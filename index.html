@@ -2232,6 +2232,7 @@ async function renderAdminDashboard() {
     const { data: allTeachers } = await supabaseClient.from('teachers').select('*');
     const teacherIds = (allTeachers || []).map(t => t.user_id);
     const pendingTeachers = (allTeachers || []).filter(t => t.status === 'pending');
+    const { count: proposalPending } = await supabaseClient.from('course_proposals').select('id', { count: 'exact', head: true }).eq('status', 'pending');
     const { count: offlinePending } = await supabaseClient.from('offline_requests').select('id', { count: 'exact', head: true }).eq('status', 'pending');
     const teacherName = {}; (allTeachers || []).forEach(t => teacherName[t.user_id] = t.full_name);
     const { data: pendingAll } = await supabaseClient.from('profiles').select('*').eq('status', 'pending');
@@ -2261,6 +2262,7 @@ async function renderAdminDashboard() {
             <div class="tab" id="bundleSettingsTab">📦 Pengaturan Bundle</div>
             <div class="tab" id="practicalTab">Nilai Praktik</div>
             <div class="tab" id="liveAdminTab">🎥 Live Session</div>
+            <div class="tab" id="proposalAdminTab">💡 Usulan Kursus${proposalPending ? ' (' + proposalPending + ')' : ''}</div>
             <div class="tab" id="offlineAdminTab">📍 Kelas Offline${offlinePending ? ' (' + offlinePending + ')' : ''}</div>
             <div class="tab" id="graduatedTab">🎓 Peserta Lulus</div>
         </div>
@@ -2294,13 +2296,14 @@ async function renderAdminDashboard() {
                 `).join('') || '<p>✨ Tidak ada pengajuan pencairan komisi.</p>'}
             </div>
 
+            ${proposalPending ? `<div class="card" style="border:2px solid #2980b9;"><h2>💡 ${proposalPending} Usulan Kursus Baru</h2><p>Calon pengajar mengusulkan kursus. Tambahkan kursusnya dulu agar mereka bisa mendaftar.</p><button onclick="document.getElementById('proposalAdminTab').click()" style="background:#2980b9;">Lihat Usulan</button></div>` : ''}
             ${offlinePending ? `<div class="card" style="border:2px solid #8e44ad;"><h2>📍 ${offlinePending} Pengajuan Kelas Offline Baru</h2><p>Peserta mengajukan kelas offline Ruqyah. Konfirmasi ketersediaan pemateri secara manual.</p><button onclick="renderOfflineAdminFromDash()" style="background:#8e44ad;">Lihat Pengajuan</button></div>` : ''}
             <div class="card">
                 <h2>👨‍🏫 Pendaftaran Pengajar Menunggu (${pendingTeachers.length})</h2>
                 ${pendingTeachers.map(t => `
                     <div style="border-bottom:1px solid #eee; padding:10px;">
                         <strong>${escapeHtml(t.full_name || '-')}</strong> (${escapeHtml(t.email || '-')})<br>
-                        WhatsApp: ${escapeHtml(t.phone || '-')}<br><small>${escapeHtml(t.bio || '')}</small><br>
+                        WhatsApp: ${escapeHtml(t.phone || '-')}<br>🎯 Kursus diajukan: <strong>${escapeHtml(coursesData.find(c => Number(c.id) === Number(t.requested_course_id))?.title || '-')}</strong><br><small>${escapeHtml(t.bio || '')}</small><br>
                         <button class="approve-teacher" data-id="${t.user_id}" style="background:#27ae60;">✅ Setujui</button>
                         <button class="reject-teacher" data-id="${t.user_id}" style="background:#e74c3c;">❌ Tolak</button>
                     </div>`).join('') || '<p>✨ Tidak ada pendaftaran pengajar pending.</p>'}
@@ -2356,6 +2359,7 @@ async function renderAdminDashboard() {
     document.getElementById("practicalTab").onclick = () => renderPracticalScoresAdmin();
     document.getElementById("liveAdminTab").onclick = () => renderLiveAdmin();
     document.getElementById("offlineAdminTab").onclick = () => renderOfflineAdmin();
+    document.getElementById("proposalAdminTab").onclick = () => renderProposalAdmin();
     document.getElementById("graduatedTab").onclick = () => renderGraduatedStudents();
     
     // Approve User
@@ -2379,8 +2383,7 @@ async function renderAdminDashboard() {
     });
     
     document.querySelectorAll(".approve-teacher").forEach(btn => { btn.onclick = async () => {
-        const { error } = await supabaseClient.from('teachers').update({ status: 'approved' }).eq('user_id', btn.getAttribute("data-id"));
-        alert(error ? "❌ " + error.message : "✅ Pengajar disetujui! Tugaskan kursus lewat menu Kelola Kursus."); renderAdminDashboard(); }; });
+        alert(await approveTeacherWithCourse(btn.getAttribute("data-id"))); renderAdminDashboard(); }; });
     document.querySelectorAll(".reject-teacher").forEach(btn => { btn.onclick = async () => {
         if (!confirm("Tolak pendaftaran pengajar ini?")) return;
         const { error } = await supabaseClient.from('teachers').update({ status: 'banned' }).eq('user_id', btn.getAttribute("data-id"));
@@ -4003,7 +4006,20 @@ async function getTeacherBalance(shares) {
 }
 
 // ======================== TEACHER: DAFTAR & LOGIN ========================
-function renderTeacherRegister() {
+async function renderTeacherRegister() {
+    document.getElementById("appRoot").innerHTML = '<div class="card"><div class="alert-info">Memuat daftar kursus...</div></div>';
+    const { data: rc, error: rcErr } = await supabaseClient.rpc('registerable_courses');
+    if (rcErr) { document.getElementById("appRoot").innerHTML = `<div class="card"><div class="alert-warning">Gagal memuat daftar kursus: ${escapeHtml(rcErr.message)}<br><small>Admin perlu menjalankan registration_migration.sql.</small></div><button class="btn-back" onclick="window.location.hash='#landing'">Kembali</button></div>`; return; }
+    const allCourses = rc || [];
+    if (!allCourses.some(c => !c.has_teacher)) {
+        document.getElementById("appRoot").innerHTML = `<div class="card"><h2>👨‍🏫 Pendaftaran Pengajar</h2>
+            <div class="alert-warning">Saat ini <strong>semua kursus sudah memiliki pengajar</strong>, sehingga pendaftaran pengajar belum dibuka.</div>
+            <p>Punya keahlian yang bisa diajarkan lewat kelas online? Ajukan usulan kursus kepada admin. Setelah kursusnya ditambahkan, Anda dapat mendaftar sebagai pengajar.</p>
+            <button class="btn-primary" onclick="window.location.hash='#propose-course'">💡 Usulkan Kursus Baru</button>
+            <button class="btn-outline" onclick="window.location.hash='#teacher-login'">Sudah punya akun pengajar</button>
+            <button class="btn-back" onclick="window.location.hash='#landing'">Kembali</button></div>`;
+        return;
+    }
     document.getElementById("appRoot").innerHTML = `<div class="card"><h2>👨‍🏫 Daftar Sebagai Pengajar</h2>
         <div class="alert-info">Pendaftaran pengajar harus disetujui admin. Setelah disetujui, admin akan menugaskan kursus & persentase bagi hasil untuk Anda.</div>
         <form id="teacherRegForm">
@@ -4011,7 +4027,10 @@ function renderTeacherRegister() {
             <div class="form-group"><label>Email</label><input type="email" id="trEmail" required></div>
             <div class="form-group"><label>Password (min 6 karakter)</label><input type="password" id="trPass" required minlength="6"></div>
             <div class="form-group"><label>No WhatsApp</label><input type="text" id="trPhone" required></div>
-            <div class="form-group"><label>Bidang keahlian / pengalaman mengajar</label><textarea id="trBio" rows="3" required></textarea></div>
+            <div class="form-group"><label>Kursus yang ingin Anda ajar</label>
+                <select id="trCourse" required><option value="">-- Pilih kursus --</option>${allCourses.map(c => `<option value="${c.id}" ${c.has_teacher ? 'disabled' : ''}>${escapeHtml(c.title)}${c.has_teacher ? ' (sudah ada pengajar)' : ''}</option>`).join('')}</select>
+                <small>Hanya kursus yang belum memiliki pengajar yang bisa dipilih. Keahlian Anda belum ada di daftar? <a href="#propose-course">Usulkan kursus baru</a>.</small></div>
+            <div class="form-group"><label>Pengalaman & kualifikasi mengajar</label><textarea id="trBio" rows="3" required></textarea></div>
             <div class="form-group"><label>📄 Surat Perjanjian Kerja Sama (baca sampai selesai)</label>
                 <div style="max-height:300px; overflow:auto; border:1px solid rgba(128,128,128,0.4); border-radius:10px; padding:12px; font-size:0.88rem; line-height:1.55;">${teacherAgreementHtml()}</div></div>
             <div class="form-group"><label>Tanda tangan elektronik — ketik ulang nama lengkap Anda</label><input type="text" id="trSign" required placeholder="Sama persis dengan nama di atas"></div>
@@ -4028,13 +4047,13 @@ function renderTeacherRegister() {
         if (document.getElementById("trSign").value.trim().toLowerCase() !== document.getElementById("trName").value.trim().toLowerCase()) {
             alert("Tanda tangan elektronik harus sama dengan nama lengkap Anda."); btn.disabled = false; btn.textContent = "Kirim Pendaftaran"; return; }
         const meta = { full_name: document.getElementById("trName").value.trim(), phone: document.getElementById("trPhone").value.trim(),
-            bio: document.getElementById("trBio").value.trim(), role: 'teacher', status: 'pending',
+            bio: document.getElementById("trBio").value.trim(), course_id: document.getElementById("trCourse").value, role: 'teacher', status: 'pending',
             agreement_version: AGREEMENT_VERSION, agreed_at: new Date().toISOString(), esign: document.getElementById("trSign").value.trim() };
         const { data, error } = await supabaseClient.auth.signUp({ email, password: document.getElementById("trPass").value, options: { data: meta } });
-        if (error) { alert("Registrasi gagal: " + error.message); btn.disabled = false; btn.textContent = "Kirim Pendaftaran"; return; }
+        if (error) { alert("Registrasi gagal: " + (/sudah memiliki pengajar/.test(error.message) ? "kursus ini baru saja mendapat pengajar. Pilih kursus lain." : error.message)); btn.disabled = false; btn.textContent = "Kirim Pendaftaran"; return; }
         // Jika langsung punya sesi (tanpa konfirmasi email), pastikan baris teachers ada, lalu keluar
         if (data?.session && data?.user) {
-            await supabaseClient.from('teachers').upsert({ user_id: data.user.id, full_name: meta.full_name, email, phone: meta.phone, bio: meta.bio, status: 'pending', agreement_version: meta.agreement_version, agreed_at: meta.agreed_at, esign: meta.esign }, { onConflict: 'user_id', ignoreDuplicates: true });
+            await supabaseClient.from('teachers').upsert({ user_id: data.user.id, full_name: meta.full_name, email, phone: meta.phone, bio: meta.bio, status: 'pending', agreement_version: meta.agreement_version, agreed_at: meta.agreed_at, esign: meta.esign, requested_course_id: parseInt(meta.course_id) }, { onConflict: 'user_id', ignoreDuplicates: true });
             await supabaseClient.auth.signOut();
         }
         alert("✅ Pendaftaran pengajar terkirim! Tunggu persetujuan admin, lalu login lewat halaman Login Pengajar.");
@@ -4356,8 +4375,9 @@ async function renderTeacherManager() {
         </tbody></table></div><button id="backBtn" class="btn-back" style="margin-top:12px;">Kembali</button></div>`;
     document.getElementById("backBtn").onclick = () => renderAdminDashboard();
     document.querySelectorAll(".t-set").forEach(b => b.onclick = async () => {
-        const { error: e } = await supabaseClient.from('teachers').update({ status: b.getAttribute("data-s") }).eq('user_id', b.getAttribute("data-id"));
-        if (e) alert("❌ " + e.message); renderTeacherManager();
+        if (b.getAttribute("data-s") === 'approved') { alert(await approveTeacherWithCourse(b.getAttribute("data-id"))); }
+        else { const { error: e } = await supabaseClient.from('teachers').update({ status: b.getAttribute("data-s") }).eq('user_id', b.getAttribute("data-id")); if (e) alert("❌ " + e.message); }
+        renderTeacherManager();
     });
     document.querySelectorAll(".t-del").forEach(b => b.onclick = async () => {
         if (!confirm("Hapus pengajar ini beserta penugasan kursusnya?")) return;
@@ -4952,6 +4972,96 @@ async function renderOfflineAdmin() {
 
 window.renderOfflineAdminFromDash = () => { const t = document.getElementById('offlineAdminTab'); if (t) t.click(); };
 
+// ======================== SYARAT PENDAFTARAN PENGAJAR: PILIH KURSUS ========================
+// Menyetujui pengajar; bila kursus yang diajukan masih kosong, otomatis ditugaskan dengan bagi hasil 50%.
+async function approveTeacherWithCourse(userId) {
+    const { data: t } = await supabaseClient.from('teachers').select('*').eq('user_id', userId).maybeSingle();
+    const { error } = await supabaseClient.from('teachers').update({ status: 'approved' }).eq('user_id', userId);
+    if (error) return "❌ " + error.message;
+    let note = "✅ Pengajar disetujui.";
+    const cid = t?.requested_course_id;
+    if (cid) {
+        const { data: taken } = await supabaseClient.from('teacher_courses').select('teacher_id').eq('course_id', cid).limit(1);
+        const course = coursesData.find(c => Number(c.id) === Number(cid));
+        if (taken && taken.length) note += `\n⚠️ Kursus "${course?.title || cid}" ternyata sudah punya pengajar lain. Atur penugasan di Kelola Kursus.`;
+        else {
+            const { error: ae } = await supabaseClient.from('teacher_courses').insert({ teacher_id: userId, course_id: cid, share_percent: 50 });
+            if (ae) note += "\n⚠️ Gagal menugaskan kursus: " + ae.message;
+            else {
+                note += `\nKursus "${course?.title || cid}" otomatis ditugaskan (bagi hasil 50%).`;
+                if (course && !(course.teacher_name || '').trim()) {
+                    await supabaseClient.from('courses').update({ teacher_name: t.full_name || '', teacher_signature: t.signature || '' }).eq('id', cid);
+                    await CacheDB.delete('courses');
+                }
+            }
+        }
+    } else note += "\nTugaskan kursus lewat menu Kelola Kursus.";
+    return note;
+}
+
+async function renderCourseProposal() {
+    document.getElementById("appRoot").innerHTML = `<div class="card"><h2>💡 Usulkan Kursus Baru</h2>
+        <div class="alert-info">Punya keahlian yang belum ada di daftar kursus kami? Ajukan di sini. Jika disetujui, admin akan menambahkan kursusnya terlebih dahulu, lalu Anda dapat mendaftar sebagai pengajar kursus tersebut.</div>
+        <form id="proposalForm">
+            <div class="form-group"><label>Nama Lengkap</label><input type="text" id="cpName" required maxlength="100"></div>
+            <div class="form-group"><label>Email</label><input type="email" id="cpEmail" required maxlength="120"></div>
+            <div class="form-group"><label>No WhatsApp</label><input type="text" id="cpPhone" required maxlength="30"></div>
+            <div class="form-group"><label>Judul kursus yang diusulkan</label><input type="text" id="cpTitle" required maxlength="120"></div>
+            <div class="form-group"><label>Gambaran materi & target peserta</label><textarea id="cpDesc" rows="4" required maxlength="2000"></textarea></div>
+            <div class="form-group"><label>Pengalaman / kualifikasi Anda</label><textarea id="cpExp" rows="3" required maxlength="1500"></textarea></div>
+            <div class="form-group"><label>Tautan contoh mengajar / portofolio (opsional)</label><input type="url" id="cpLink" maxlength="300" placeholder="https://"></div>
+            <button type="submit" class="btn-success">📨 Kirim Usulan</button>
+            <button type="button" class="btn-back" onclick="window.location.hash='#register-teacher'">Kembali</button>
+        </form></div>`;
+    document.getElementById("proposalForm").onsubmit = async (e) => {
+        e.preventDefault();
+        const btn = e.target.querySelector('button[type="submit"]'); btn.disabled = true;
+        const { error } = await supabaseClient.rpc('submit_course_proposal', {
+            p_name: document.getElementById("cpName").value.trim(), p_email: document.getElementById("cpEmail").value.trim(),
+            p_phone: document.getElementById("cpPhone").value.trim(), p_title: document.getElementById("cpTitle").value.trim(),
+            p_desc: document.getElementById("cpDesc").value.trim(), p_exp: document.getElementById("cpExp").value.trim(),
+            p_link: document.getElementById("cpLink").value.trim() });
+        if (error) { alert("❌ Gagal mengirim: " + error.message); btn.disabled = false; return; }
+        document.getElementById("proposalForm").outerHTML = `<div class="alert-success">✅ Usulan terkirim. Admin akan menghubungi Anda lewat WhatsApp/email. Setelah kursus ditambahkan, silakan daftar sebagai pengajar.</div>
+            <button onclick="window.location.hash='#register-teacher'">Ke Halaman Daftar Pengajar</button>`;
+    };
+}
+
+async function renderProposalAdmin() {
+    const box = document.getElementById("adminContent");
+    box.innerHTML = '<div class="card"><div class="alert-info">Memuat...</div></div>';
+    const { data, error } = await supabaseClient.from('course_proposals').select('*').order('created_at', { ascending: false });
+    if (error) { box.innerHTML = `<div class="card"><div class="alert-danger">${escapeHtml(error.message)}<br><small>Jalankan registration_migration.sql.</small></div></div>`; return; }
+    const st = { pending: ['⏳ Menunggu', '#f39c12'], approved: ['✅ Disetujui', '#27ae60'], rejected: ['❌ Ditolak', '#e74c3c'] };
+    box.innerHTML = `<div class="card"><h2>💡 Usulan Kursus Baru (${(data || []).filter(p => p.status === 'pending').length} menunggu)</h2>
+        <div class="alert-info">Jika disetujui: tambahkan kursusnya di menu <strong>Kelola Kursus</strong>, lalu beri tahu pengusul agar mendaftar sebagai pengajar.</div>
+        ${(data || []).map(p => { const s = st[p.status] || [p.status, '#888'];
+            const wa = `https://wa.me/${waNumber(p.phone)}?text=${encodeURIComponent(p.status === 'rejected' ? `Assalamu'alaikum ${p.name}, terima kasih atas usulan kursus "${p.title}". Mohon maaf usulan belum dapat kami setujui saat ini. ${p.admin_note || ''}` : `Assalamu'alaikum ${p.name}, usulan kursus "${p.title}" kami setujui. Kursus sudah/akan ditambahkan; silakan daftar sebagai pengajar lewat ${location.origin}${location.pathname}#register-teacher`)}`;
+            return `<div style="border:1px solid rgba(128,128,128,0.3); border-radius:12px; padding:14px; margin:12px 0;">
+            <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px;"><strong>${escapeHtml(p.title)}</strong><span style="color:${s[1]}; font-weight:bold;">${s[0]}</span></div>
+            <div style="font-size:0.9rem; line-height:1.6; margin-top:6px;">👤 ${escapeHtml(p.name)} · ${escapeHtml(p.email)} · 📞 ${escapeHtml(p.phone)}<br>
+                <strong>Materi:</strong> ${escapeHtml(p.description)}<br><strong>Pengalaman:</strong> ${escapeHtml(p.experience)}<br>
+                ${p.link ? `🔗 <a href="${escapeHtml(p.link)}" target="_blank" rel="noopener noreferrer">${escapeHtml(p.link)}</a><br>` : ''}
+                ${p.admin_note ? '🗒️ <em>' + escapeHtml(p.admin_note) + '</em><br>' : ''}<small>${new Date(p.created_at).toLocaleString('id-ID')}</small></div>
+            <div style="margin-top:10px;"><a href="${wa}" target="_blank" rel="noopener" style="display:inline-block; background:#25d366; color:white; padding:6px 14px; border-radius:20px; text-decoration:none; font-size:0.9rem;">💬 WhatsApp</a>
+            ${p.status !== 'approved' ? `<button class="cp-ok" data-id="${p.id}" style="background:#27ae60; padding:5px 12px;">✅ Setujui</button>` : ''}
+            ${p.status !== 'rejected' ? `<button class="cp-no" data-id="${p.id}" style="background:#e74c3c; padding:5px 12px;">❌ Tolak</button>` : ''}
+            <button class="cp-del" data-id="${p.id}" style="background:#7f8c8d; padding:5px 12px;">Hapus</button></div></div>`; }).join('') || '<p>Belum ada usulan.</p>'}
+        <button id="backBtn" class="btn-back">Kembali</button></div>`;
+    document.getElementById("backBtn").onclick = () => renderAdminDashboard();
+    const setSt = async (id, status, q) => {
+        const note = prompt(q, ''); if (note === null) return;
+        const { error: er } = await supabaseClient.from('course_proposals').update({ status, admin_note: note.trim() || null }).eq('id', id);
+        if (er) alert("❌ " + er.message); renderProposalAdmin();
+    };
+    document.querySelectorAll(".cp-ok").forEach(b => b.onclick = () => setSt(b.dataset.id, 'approved', "Catatan untuk pengusul (opsional):"));
+    document.querySelectorAll(".cp-no").forEach(b => b.onclick = () => setSt(b.dataset.id, 'rejected', "Alasan penolakan:"));
+    document.querySelectorAll(".cp-del").forEach(b => b.onclick = async () => {
+        if (!confirm("Hapus usulan ini?")) return;
+        await supabaseClient.from('course_proposals').delete().eq('id', b.dataset.id); renderProposalAdmin();
+    });
+}
+
 // ======================== ROUTING ========================
 async function route() {
     let hash = window.location.hash.slice(1);
@@ -4963,6 +5073,7 @@ async function route() {
     else if (hash === "forgot-password") renderForgotPassword();
     else if (hash === "dashboard") { if (currentUser) renderUserDashboard(); else window.location.hash = "#login"; }
     else if (hash === "register-teacher") renderTeacherRegister();
+    else if (hash === "propose-course") renderCourseProposal();
     else if (hash === "teacher-login") renderTeacherLogin();
     else if (hash === "teacher-dashboard") { if (currentUser && currentTeacher && currentTeacher.status === 'approved') renderTeacherDashboard(); else window.location.hash = "#teacher-login"; }
     else if (hash === "admin") renderAdminLogin();
