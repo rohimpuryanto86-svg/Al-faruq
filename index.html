@@ -379,6 +379,8 @@ let practicalScores = [];
 let landingCountdownInterval = null;
 let selectedPPOBProduct = null;
 let appSettings = {};
+let currentTeacher = null;
+let panelMode = 'admin';
 
 // ======================== HELPER FUNCTIONS ========================
 function showLoading(msg) { document.getElementById("appRoot").innerHTML = `<div style="text-align:center; padding:80px 20px; color:white;"><div style="font-size:3rem;">⏳</div><p>${msg || "Memuat..."}</p></div>`; }
@@ -397,7 +399,7 @@ async function initSupabase() {
         document.getElementById("appRoot").innerHTML = skeletonDashboard();
         await loadBadges();
         const { data: { session } } = await supabaseClient.auth.getSession();
-        if (session) { currentUser = session.user; await loadUserProfile(); await checkAdminStatus(); }
+        if (session) { currentUser = session.user; await loadUserProfile(); await checkAdminStatus(); await loadTeacher(); }
         await loadCourses();
         await loadAppSettings();
         return true;
@@ -616,9 +618,9 @@ let activePay = null; // { orderId, timer, tick, done }
 
 const ORDER_STATUS_LABEL = { pending: '⏳ Menunggu bayar', paid: '✅ Lunas', expired: '⌛ Kedaluwarsa', failed: '❌ Gagal' };
 
-async function startCheckout(payload, onPaid) {
+async function startCheckout(payload, onPaid, fn = "midtrans-pay") {
     try {
-        const { data, error } = await supabaseClient.functions.invoke("midtrans-pay", { body: { action: "create", ...payload } });
+        const { data, error } = await supabaseClient.functions.invoke(fn, { body: { action: "create", ...payload } });
         if (error) {
             let msg = error.message;
             try { const j = await error.context?.json?.(); if (j?.error) msg = j.error; } catch (_) {}
@@ -628,7 +630,7 @@ async function startCheckout(payload, onPaid) {
         showQrisModal({
             order_id: data.order_id, item_name: data.item_name, gross_amount: data.gross_amount,
             qr_string: data.qr_string, qr_url: data.qr_url, expires_at: data.expires_at
-        }, onPaid);
+        }, onPaid, fn);
     } catch (e) {
         alert("❌ " + e.message);
     }
@@ -641,7 +643,7 @@ function closePayModal() {
 }
 window.closePayModal = closePayModal;
 
-function showQrisModal(order, onPaid) {
+function showQrisModal(order, onPaid, fn = "midtrans-pay") {
     closePayModal();
     document.body.insertAdjacentHTML('beforeend', `
         <div class="modal" id="payModal" style="display:flex;">
@@ -686,7 +688,7 @@ function showQrisModal(order, onPaid) {
         // Setiap 3x polling, minta server cek ke Midtrans (cadangan bila webhook terlambat)
         if (activePay.polls % 3 === 0) {
             try {
-                const { data } = await supabaseClient.functions.invoke("midtrans-pay", { body: { action: "status", order_id: order.order_id } });
+                const { data } = await supabaseClient.functions.invoke(fn, { body: { action: "status", order_id: order.order_id } });
                 status = data?.status; providerStatus = data?.provider_status;
             } catch (_) {}
         }
@@ -887,6 +889,7 @@ function renderLandingPage() {
         <button class="btn-primary" onclick="window.location.hash='#register'">Daftar Sekarang</button>
         <button class="btn-outline" onclick="window.location.hash='#login'">Login</button>
         </div></div></div>
+        <div id="landingLive"></div>
         <div class="benefit-grid">
           <div class="benefit-card">
             <div class="benefit-icon">📖</div>
@@ -947,6 +950,10 @@ function renderLandingPage() {
             </ul>
           </div>
         </div>
+        <div class="card" style="text-align:center;"><h2>👨‍🏫 Ingin Mengajar di ALFARUQ?</h2>
+        <p>Daftar sebagai pengajar, kelola materi kursus Anda, dan dapatkan bagi hasil dari setiap penjualan.</p>
+        <button class="btn-primary" onclick="window.location.hash='#register-teacher'">Daftar Pengajar</button>
+        <button class="btn-outline" onclick="window.location.hash='#teacher-login'">Login Pengajar</button></div>
         <div class="card"><h2 style="text-align:center;">Program Reseller</h2>
         <table class="commission-table"><thead><tr><th>Level</th><th>Referral</th><th>Komisi</th></tr></thead>
         <tbody><tr><td>BASIC</td><td>0-49</td><td>20%</td></tr><tr><td>BRONZE</td><td>50-99</td><td>25%</td></tr><tr><td>SILVER</td><td>100-499</td><td>30%</td></tr><tr><td>GOLD</td><td>500-999</td><td>35%</td></tr><tr><td>PLATINUM</td><td>1000-4999</td><td>40%</td></tr><tr><td>DIAMOND</td><td>5000+</td><td>50%</td></tr></tbody></table></div>
@@ -976,6 +983,7 @@ function renderLandingPage() {
     updateLandingCountdown();
     if (landingCountdownInterval) clearInterval(landingCountdownInterval);
     landingCountdownInterval = setInterval(updateLandingCountdown, 1000);
+    renderLandingLive();
 }
 
 function updateLandingCountdown() {
@@ -1058,6 +1066,11 @@ function renderLoginForm() {
         currentUser = data.user;
         try { await loadUserProfile(); } catch(profileErr) { console.warn("loadUserProfile error:", profileErr); }
         try { await checkAdminStatus(); } catch(adminErr) { console.warn("checkAdminStatus error:", adminErr); }
+        await loadTeacher();
+        if (currentTeacher) {
+            if (currentTeacher.status === 'approved') { window.location.hash = "#teacher-dashboard"; return; }
+            alert("Akun pengajar Anda belum disetujui admin / tidak aktif."); await supabaseClient.auth.signOut(); currentUser = null; currentTeacher = null; window.location.hash = "#landing"; return;
+        }
         // Blokir hanya jika profil berhasil dimuat dan status jelas diketahui
         if (currentUser.status === 'banned') { alert("Akun Anda telah diblokir. Hubungi admin."); await supabaseClient.auth.signOut(); window.location.hash = "#landing"; return; }
         if (currentUser.profile && currentUser.status === 'pending') { alert("Akun Anda belum disetujui admin. Silakan tunggu verifikasi."); await supabaseClient.auth.signOut(); window.location.hash = "#landing"; return; }
@@ -1091,6 +1104,7 @@ async function renderUserDashboard() {
             <div class="tab" id="certificateTab">Sertifikat</div>
             <div class="tab" id="reportTab">Rapor & Badge</div>
             <div class="tab" id="resellerTab">Reseller</div>
+            <div class="tab" id="liveTab">🎥 Live Session</div>
             <div class="tab" id="ordersTab">🧾 Riwayat Bayar</div>
             <div class="tab" id="guideTab">📘 Panduan</div>
             <div class="tab" id="logoutTab">Logout</div>
@@ -1130,6 +1144,8 @@ async function renderUserDashboard() {
     document.getElementById("coursesTab").onclick = () => renderStorePage();
     document.getElementById("progressTab").onclick = () => renderProgressPage();
     document.getElementById("ordersTab").onclick = () => renderOrderHistory();
+    document.getElementById("liveTab").onclick = () => renderLivePage();
+    checkPendingLive();
     const ppobTabEl = document.getElementById("ppobTab"); if (ppobTabEl) ppobTabEl.onclick = () => renderPPOBPage();
     document.getElementById("certificateTab").onclick = () => renderCertificatePage();
     document.getElementById("reportTab").onclick = () => renderReportPage();
@@ -1246,6 +1262,7 @@ async function renderStorePage() {
                             }
                             ${c.telegram_group ? `<a href="${c.telegram_group}" target="_blank" class="btn-telegram">Grup Diskusi</a>` : ''}
                         </div>
+                        ${isRuqyahCourse(c) ? `<button class="offline-req" data-id="${c.id}" style="background:#8e44ad; margin-top:8px; width:100%;">📍 Ajukan Kelas Offline</button>` : ''}
                     </div>
                 `;
             }).join('')}
@@ -1265,6 +1282,7 @@ async function renderStorePage() {
         };
     });
     
+    document.querySelectorAll(".offline-req").forEach(btn => { btn.onclick = () => renderOfflineRequest(parseInt(btn.getAttribute("data-id"))); });
     document.querySelectorAll(".study-course").forEach(btn => {
         btn.onclick = () => {
             let id = parseInt(btn.getAttribute("data-id"));
@@ -2210,7 +2228,15 @@ function renderAdminLogin() {
 }
 
 async function renderAdminDashboard() {
-    const { data: pendingUsers } = await supabaseClient.from('profiles').select('*').eq('status', 'pending');
+    panelMode = 'admin';
+    const { data: allTeachers } = await supabaseClient.from('teachers').select('*');
+    const teacherIds = (allTeachers || []).map(t => t.user_id);
+    const pendingTeachers = (allTeachers || []).filter(t => t.status === 'pending');
+    const { count: offlinePending } = await supabaseClient.from('offline_requests').select('id', { count: 'exact', head: true }).eq('status', 'pending');
+    const teacherName = {}; (allTeachers || []).forEach(t => teacherName[t.user_id] = t.full_name);
+    const { data: pendingAll } = await supabaseClient.from('profiles').select('*').eq('status', 'pending');
+    const pendingUsers = (pendingAll || []).filter(u => !teacherIds.includes(u.user_id));
+    const { data: teacherPayouts } = await supabaseClient.from('withdraw_requests').select('*').eq('status', 'pending').eq('type', 'teacher_share').order('created_at');
     const { data: payouts } = await supabaseClient.from('withdraw_requests').select('*').eq('status', 'pending').eq('type', 'commission').order('created_at');
     const { data: failedPpob } = await supabaseClient.from('orders').select('*').eq('kind', 'ppob').eq('status', 'paid').eq('provider_status', 'failed').order('created_at', { ascending: false });
     const nameOf = {};
@@ -2224,8 +2250,8 @@ async function renderAdminDashboard() {
             <div class="tab" id="logoutAdmin">Logout</div>
             <div class="tab active">Admin Panel</div>
             <div class="tab" id="generalSettingsTab">Pengaturan Umum</div>
-            <div class="tab" id="editCourseJsonTab">Edit Kursus (JSON)</div>
-            <div class="tab" id="editCourseUITab">Edit Kursus (UI Form)</div>
+            <div class="tab" id="courseManagerTab">📚 Kelola Kursus</div>
+            <div class="tab" id="teacherManagerTab">👨‍🏫 Pengajar${pendingTeachers.length ? ' (' + pendingTeachers.length + ')' : ''}</div>
             <div class="tab" id="salesReportTab">Laporan Penjualan</div>
             <div class="tab" id="promoTab">Diskon</div>
             <div class="tab" id="financialTab">Laporan Keuangan</div>
@@ -2234,6 +2260,8 @@ async function renderAdminDashboard() {
             <div class="tab" id="ppobMarkupTab">PPOB Markup</div>
             <div class="tab" id="bundleSettingsTab">📦 Pengaturan Bundle</div>
             <div class="tab" id="practicalTab">Nilai Praktik</div>
+            <div class="tab" id="liveAdminTab">🎥 Live Session</div>
+            <div class="tab" id="offlineAdminTab">📍 Kelas Offline${offlinePending ? ' (' + offlinePending + ')' : ''}</div>
             <div class="tab" id="graduatedTab">🎓 Peserta Lulus</div>
         </div>
         <div id="adminContent">
@@ -2266,6 +2294,34 @@ async function renderAdminDashboard() {
                 `).join('') || '<p>✨ Tidak ada pengajuan pencairan komisi.</p>'}
             </div>
 
+            ${offlinePending ? `<div class="card" style="border:2px solid #8e44ad;"><h2>📍 ${offlinePending} Pengajuan Kelas Offline Baru</h2><p>Peserta mengajukan kelas offline Ruqyah. Konfirmasi ketersediaan pemateri secara manual.</p><button onclick="renderOfflineAdminFromDash()" style="background:#8e44ad;">Lihat Pengajuan</button></div>` : ''}
+            <div class="card">
+                <h2>👨‍🏫 Pendaftaran Pengajar Menunggu (${pendingTeachers.length})</h2>
+                ${pendingTeachers.map(t => `
+                    <div style="border-bottom:1px solid #eee; padding:10px;">
+                        <strong>${escapeHtml(t.full_name || '-')}</strong> (${escapeHtml(t.email || '-')})<br>
+                        WhatsApp: ${escapeHtml(t.phone || '-')}<br><small>${escapeHtml(t.bio || '')}</small><br>
+                        <button class="approve-teacher" data-id="${t.user_id}" style="background:#27ae60;">✅ Setujui</button>
+                        <button class="reject-teacher" data-id="${t.user_id}" style="background:#e74c3c;">❌ Tolak</button>
+                    </div>`).join('') || '<p>✨ Tidak ada pendaftaran pengajar pending.</p>'}
+            </div>
+
+            <div class="card">
+                <h2>💸 Pencairan Bagi Hasil Pengajar (${teacherPayouts?.length || 0})</h2>
+                ${(teacherPayouts || []).map(w => `
+                    <div style="border-bottom:1px solid #eee; padding:10px; margin-bottom:10px; background:#f9f9f9; border-radius:8px; color:#333;">
+                        <div><strong>Pengajar:</strong> ${escapeHtml(teacherName[w.user_id] || w.user_id.substring(0, 12))}</div>
+                        <div><strong>Jumlah:</strong> <span style="color:#e74c3c; font-weight:bold;">${formatRupiah(w.amount)}</span></div>
+                        <div><strong>Tujuan:</strong> ${escapeHtml((w.bank_name || '-').toUpperCase())} — <code>${escapeHtml(w.bank_account || '-')}</code></div>
+                        <div><strong>Catatan:</strong> ${escapeHtml(w.notes || '-')}</div>
+                        <div><strong>Tanggal:</strong> ${new Date(w.created_at).toLocaleString('id-ID')}</div>
+                        <div style="margin-top:10px;">
+                            <button class="approve-tpayout" data-id="${w.id}" data-amount="${w.amount}" style="background:#27ae60; padding:5px 15px;">✅ Sudah Ditransfer</button>
+                            <button class="reject-tpayout" data-id="${w.id}" style="background:#e74c3c; padding:5px 15px;">❌ Tolak</button>
+                        </div>
+                    </div>`).join('') || '<p>✨ Tidak ada pengajuan pencairan pengajar.</p>'}
+            </div>
+
             <div class="card">
                 <h2>⚠️ PPOB Dibayar tapi Gagal Dikirim (${failedPpob?.length || 0})</h2>
                 ${(failedPpob || []).map(o => `
@@ -2288,8 +2344,8 @@ async function renderAdminDashboard() {
     document.getElementById("logoutAdmin").onclick = async () => { await supabaseClient.auth.signOut(); window.location.hash = "#landing"; };
     document.getElementById("backBtn").onclick = () => window.location.hash = "#landing";
     document.getElementById("generalSettingsTab").onclick = () => renderGeneralSettings();
-    document.getElementById("editCourseJsonTab").onclick = () => renderEditCourseJson();
-    document.getElementById("editCourseUITab").onclick = () => renderCourseUIEditor();
+    document.getElementById("courseManagerTab").onclick = () => renderCourseManager();
+    document.getElementById("teacherManagerTab").onclick = () => renderTeacherManager();
     document.getElementById("salesReportTab").onclick = () => renderSalesReport();
     document.getElementById("promoTab").onclick = () => renderPromoManager();
     document.getElementById("financialTab").onclick = () => renderFinancialReport();
@@ -2298,6 +2354,8 @@ async function renderAdminDashboard() {
     document.getElementById("ppobMarkupTab").onclick = () => renderPPOBMarkupSettings();
     document.getElementById("bundleSettingsTab").onclick = () => renderBundleSettings();
     document.getElementById("practicalTab").onclick = () => renderPracticalScoresAdmin();
+    document.getElementById("liveAdminTab").onclick = () => renderLiveAdmin();
+    document.getElementById("offlineAdminTab").onclick = () => renderOfflineAdmin();
     document.getElementById("graduatedTab").onclick = () => renderGraduatedStudents();
     
     // Approve User
@@ -2320,6 +2378,21 @@ async function renderAdminDashboard() {
         };
     });
     
+    document.querySelectorAll(".approve-teacher").forEach(btn => { btn.onclick = async () => {
+        const { error } = await supabaseClient.from('teachers').update({ status: 'approved' }).eq('user_id', btn.getAttribute("data-id"));
+        alert(error ? "❌ " + error.message : "✅ Pengajar disetujui! Tugaskan kursus lewat menu Kelola Kursus."); renderAdminDashboard(); }; });
+    document.querySelectorAll(".reject-teacher").forEach(btn => { btn.onclick = async () => {
+        if (!confirm("Tolak pendaftaran pengajar ini?")) return;
+        const { error } = await supabaseClient.from('teachers').update({ status: 'banned' }).eq('user_id', btn.getAttribute("data-id"));
+        alert(error ? "❌ " + error.message : "Pendaftaran ditolak."); renderAdminDashboard(); }; });
+    document.querySelectorAll(".approve-tpayout").forEach(btn => { btn.onclick = async () => {
+        if (!confirm(`Pastikan ${formatRupiah(parseInt(btn.getAttribute("data-amount")))} sudah ditransfer ke pengajar. Tandai selesai?`)) return;
+        const { error } = await supabaseClient.from('withdraw_requests').update({ status: 'approved' }).eq('id', btn.getAttribute("data-id")).eq('status', 'pending');
+        alert(error ? "❌ " + error.message : "✅ Ditandai selesai."); renderAdminDashboard(); }; });
+    document.querySelectorAll(".reject-tpayout").forEach(btn => { btn.onclick = async () => {
+        if (!confirm("Tolak pengajuan ini?")) return;
+        await supabaseClient.from('withdraw_requests').update({ status: 'rejected' }).eq('id', btn.getAttribute("data-id")); renderAdminDashboard(); }; });
+
     // Pencairan komisi: admin menandai setelah transfer manual dilakukan
     document.querySelectorAll(".approve-payout").forEach(btn => {
         btn.onclick = async () => {
@@ -2353,57 +2426,7 @@ async function renderAdminDashboard() {
             renderAdminDashboard();
         };
     });
-}// ======================== EDIT KURSUS JSON LENGKAP ========================
-async function renderEditCourseJson() {
-    await loadCourses();
-    let html = `<div class="card"><h2>📁 Edit Kursus via JSON (Upload File Langsung)</h2>
-        <div class="alert-success"><strong>🎯 CARA UPLOAD:</strong><br>1️⃣ Download Template JSON<br>2️⃣ Edit file di komputer<br>3️⃣ Upload file JSON<br>4️⃣ Validasi JSON<br>5️⃣ Simpan ke Database</div>
-        <div class="form-group"><label>📚 Pilih Kursus:</label><select id="courseSelect"><option value="">-- Buat Kursus Baru --</option>${coursesData.map(c => `<option value="${c.id}">${c.icon || '📚'} ${c.title} - ${(c.lessons || []).length} materi</option>`).join('')}</select></div>
-        <div style="display:flex; gap:10px; flex-wrap:wrap;"><button id="downloadTemplateBtn" class="btn-success">📥 Download Template JSON (30 Materi)</button>
-        <button id="uploadJsonBtn" class="btn-primary">📤 Upload File JSON</button><button id="loadCourseBtn" class="btn-info">📖 Load Kursus</button>
-        <button id="downloadJsonBtn" class="btn-success" disabled>📥 Download JSON</button><input type="file" id="jsonFileInput" accept=".json" style="display:none;"></div>
-        <div class="form-group"><label>📝 JSON Editor:</label><textarea id="jsonEditor" rows="15" style="width:100%; font-family:monospace; font-size:11px; background:#1e1e2e; color:#e0e0e0;"></textarea></div>
-        <div style="display:flex; gap:10px;"><button id="saveJsonBtn" class="btn-success" disabled>💾 Simpan</button><button id="validateJsonBtn" class="btn-primary">✅ Validasi</button><button id="backBtn" class="btn-back">Kembali</button></div>
-        <div id="jsonStatus"></div></div>`;
-    document.getElementById("adminContent").innerHTML = html;
-    
-    const courseSelect = document.getElementById("courseSelect"), jsonEditor = document.getElementById("jsonEditor");
-    const loadCourseBtn = document.getElementById("loadCourseBtn"), downloadJsonBtn = document.getElementById("downloadJsonBtn");
-    const uploadJsonBtn = document.getElementById("uploadJsonBtn"), saveJsonBtn = document.getElementById("saveJsonBtn");
-    const validateJsonBtn = document.getElementById("validateJsonBtn"), backBtn = document.getElementById("backBtn");
-    const downloadTemplateBtn = document.getElementById("downloadTemplateBtn"), jsonFileInput = document.getElementById("jsonFileInput");
-    const statusDiv = document.getElementById("jsonStatus");
-    function setStatus(msg, type) { statusDiv.innerHTML = `<div class="alert-${type}">${msg}</div>`; setTimeout(() => { if(statusDiv.innerHTML.includes(msg)) statusDiv.innerHTML = ""; }, 5000); }
-    
-    downloadTemplateBtn.onclick = () => {
-        let template = { id: null, title: "Nama Kursus Anda", icon: "📚", description: "Deskripsi kursus", price: 200000, telegram_group: "https://t.me/namagrup", lessons: [] };
-        for (let i = 1; i <= 30; i++) template.lessons.push({ number: i, title: `Pertemuan ${i}: [Isi Judul Materi]`, videoUrl: "", content: "", quiz: [] });
-        let blob = new Blob([JSON.stringify(template, null, 2)], { type: "application/json" });
-        let a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "template_kursus_30_materi.json"; a.click(); URL.revokeObjectURL(blob);
-        setStatus("✅ Template 30 materi berhasil didownload!", "success");
-    };
-    uploadJsonBtn.onclick = () => jsonFileInput.click();
-    jsonFileInput.onchange = async (e) => {
-        let file = e.target.files[0]; if (!file) return;
-        let reader = new FileReader();
-        reader.onload = async (ev) => {
-            try { let jsonData = JSON.parse(ev.target.result); jsonEditor.value = JSON.stringify(jsonData, null, 2); setStatus(`✅ File "${file.name}" berhasil diupload!`, "success"); saveJsonBtn.disabled = false; downloadJsonBtn.disabled = false;
-            if (jsonData.id) { let opt = Array.from(courseSelect.options).find(o => o.value == jsonData.id); if (opt) courseSelect.value = jsonData.id; }
-            } catch (err) { setStatus(`❌ Gagal parsing JSON: ${err.message}`, "danger"); }
-        }; reader.readAsText(file); jsonFileInput.value = "";
-    };
-    loadCourseBtn.onclick = async () => {
-        let courseId = courseSelect.value; if (!courseId) { setStatus("Pilih kursus!", "warning"); return; }
-        let course = coursesData.find(c => c.id == courseId);
-        if (course) { jsonEditor.value = JSON.stringify(course, null, 2); downloadJsonBtn.disabled = false; saveJsonBtn.disabled = false; setStatus(`✅ Kursus "${course.title}" dimuat`, "success"); }
-        else setStatus("Gagal memuat", "danger");
-    };
-    downloadJsonBtn.onclick = () => { try { let json = JSON.parse(jsonEditor.value); let fileName = `course_${json.id || Date.now()}.json`; let blob = new Blob([JSON.stringify(json, null, 2)], { type: "application/json" }); let a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = fileName; a.click(); URL.revokeObjectURL(blob); setStatus(`✅ File "${fileName}" didownload`, "success"); } catch(e) { setStatus(`JSON tidak valid: ${e.message}`, "danger"); } };
-    validateJsonBtn.onclick = () => { try { let course = JSON.parse(jsonEditor.value); let errors = []; if (!course.title) errors.push("❌ Tidak ada 'title'"); if (!course.lessons || !Array.isArray(course.lessons)) errors.push("❌ 'lessons' harus array"); if (errors.length) setStatus(errors.join("<br>"), "danger"); else setStatus(`✅ JSON VALID! ${course.lessons?.length || 0} materi`, "success"); } catch(e) { setStatus(`❌ JSON tidak valid: ${e.message}`, "danger"); } };
-    saveJsonBtn.onclick = async () => { try { let course = JSON.parse(jsonEditor.value); if (!course.id) { let maxId = Math.max(...coursesData.map(c => c.id), 0); course.id = maxId + 1; } if (!course.lessons) course.lessons = []; if (!confirm(`Simpan ${course.lessons.length} materi ke "${course.title}"?`)) return; if (await saveCourseToDB(course)) { setStatus(`✅ BERHASIL! ${course.lessons.length} materi disimpan`, "success"); await loadCourses(); location.reload(); } } catch(e) { setStatus(`❌ Gagal: ${e.message}`, "danger"); } };
-    backBtn.onclick = () => renderAdminDashboard();
-}
-async function renderPracticalScoresAdmin() {
+}async function renderPracticalScoresAdmin() {
     // Ambil daftar user
     const { data: users } = await supabaseClient
         .from('profiles')
@@ -2922,36 +2945,6 @@ async function renderGeneralSettings() {
     };
 }
 
-async function renderCourseUIEditor() {
-    let html = `<div class="card"><h2>Edit Kursus via UI Form</h2>
-        <div style="margin-bottom:15px;">
-            <button id="addCourseBtn" class="btn-success">➕ Tambah Kursus Baru</button>
-        </div>
-        <div class="course-grid">${coursesData.map(course => `<div class="course-card"><div class="course-icon">${course.icon || '📚'}</div><div class="course-title">${course.title}</div>
-        <button class="edit-course-info" data-id="${course.id}" style="background:#27ae60;">Edit Info & Grup</button>
-        <button class="edit-lessons" data-id="${course.id}" style="background:#3498db;">Edit Materi</button>
-        <button class="delete-course-btn" data-id="${course.id}" style="background:#e74c3c; margin-top:5px;">🗑️ Hapus Kursus</button></div>`).join('')}</div>
-        <button id="backBtn" class="btn-back">Kembali</button></div>`;
-    document.getElementById("adminContent").innerHTML = html;
-    document.getElementById("backBtn").onclick = () => renderAdminDashboard();
-    document.getElementById("addCourseBtn").onclick = () => renderAddCourseForm();
-    document.querySelectorAll(".edit-course-info").forEach(btn => { btn.onclick = () => { editingCourseId = btn.getAttribute("data-id"); renderEditCourseInfo(); }; });
-    document.querySelectorAll(".edit-lessons").forEach(btn => { btn.onclick = () => { editingCourseId = btn.getAttribute("data-id"); renderLessonsManager(); }; });
-    document.querySelectorAll(".delete-course-btn").forEach(btn => {
-        btn.onclick = async () => {
-            const id = parseInt(btn.getAttribute("data-id"));
-            const course = coursesData.find(c => c.id === id);
-            if (!confirm(`Hapus kursus "${course?.title}"? Tindakan ini tidak bisa dibatalkan!`)) return;
-            const { error } = await supabaseClient.from('courses').delete().eq('id', id);
-            if (error) { alert("Gagal hapus: " + error.message); return; }
-            await CacheDB.delete('courses');
-            await loadCourses(true);
-            alert("✅ Kursus berhasil dihapus!");
-            renderCourseUIEditor();
-        };
-    });
-}
-
 async function renderAddCourseForm() {
     const maxId = Math.max(...coursesData.map(c => c.id), 0);
     const newId = maxId + 1;
@@ -3003,7 +2996,7 @@ async function renderEditCourseInfo() {
         <div class="form-group"><label>Icon</label><input type="text" id="icon" value="${course.icon || '📚'}"></div>
         <div class="form-group"><label>Judul</label><input type="text" id="title" value="${course.title}"></div>
         <div class="form-group"><label>Deskripsi</label><textarea id="desc">${course.description || ''}</textarea></div>
-        <div class="form-group"><label>Harga</label><input type="number" id="price" value="${course.price}"></div>
+        <div class="form-group"><label>Harga</label><input type="number" id="price" value="${course.price}" ${panelMode === 'teacher' ? 'readonly style="opacity:0.6;"' : ''}></div>
         <div class="form-group"><label>Telegram Group</label><input type="text" id="telegramGroup" value="${course.telegram_group || ''}"></div>
         
         <hr style="margin:20px 0; border-color:#ddd;">
@@ -3264,133 +3257,6 @@ function buildLessonPreviewHtml(title, videoUrl, content, quizRaw) {
     return html;
 }
 
-async function renderSalesReport() {
-    // Ambil data penjualan dari tabel sales_transactions
-    let { data: sales, error: salesError } = await supabaseClient
-        .from('sales_transactions')
-        .select('*')
-        .order('created_at', { ascending: false });
-    
-    // Jika tabel kosong, ambil dari data pembelian di profiles
-    if (!sales || sales.length === 0) {
-        // Hitung manual dari data yang ada
-        const { data: profiles } = await supabaseClient
-            .from('profiles')
-            .select('*')
-            .eq('status', 'approved');
-        
-        let manualSales = [];
-        let totalRevenue = 0;
-        
-        for (const p of profiles || []) {
-            if (p.purchased_courses && p.purchased_courses.length > 0) {
-                for (const courseId of p.purchased_courses) {
-                    const course = coursesData.find(c => c.id === courseId);
-                    if (course) {
-                        let amount = p.is_bundle ? 800000 : course.price;
-                        if (p.price_paid) amount = p.price_paid;
-                        
-                        manualSales.push({
-                            user_name: p.full_name,
-                            course_title: course.title,
-                            amount: amount,
-                            created_at: p.created_at || new Date().toISOString()
-                        });
-                        totalRevenue += amount;
-                    }
-                }
-            }
-        }
-        
-        sales = manualSales;
-        totalRevenue = totalRevenue;
-    } else {
-        totalRevenue = sales.reduce((sum, s) => sum + (s.final_amount || s.amount), 0);
-    }
-    
-    // Hitung statistik
-    let totalTransactions = sales?.length || 0;
-    let averageTransaction = totalTransactions > 0 ? totalRevenue / totalTransactions : 0;
-    
-    // Hitung transaksi per bulan
-    let monthlyData = {};
-    for (const s of sales || []) {
-        let month = new Date(s.created_at).toLocaleDateString('id-ID', { year: 'numeric', month: 'long' });
-        if (!monthlyData[month]) monthlyData[month] = { count: 0, total: 0 };
-        monthlyData[month].count++;
-        monthlyData[month].total += (s.final_amount || s.amount);
-    }
-    
-    let html = `
-        <div class="card">
-            <h2>📊 LAPORAN PENJUALAN</h2>
-            <div class="stats-grid">
-                <div class="stat-card"><div class="stat-number">${totalTransactions}</div><div>Total Transaksi</div></div>
-                <div class="stat-card"><div class="stat-number">${formatRupiah(totalRevenue)}</div><div>Total Pendapatan</div></div>
-                <div class="stat-card"><div class="stat-number">${formatRupiah(averageTransaction)}</div><div>Rata-Rata Transaksi</div></div>
-            </div>
-        </div>
-        
-        <div class="card">
-            <h2>📈 PENJUALAN PER BULAN</h2>
-            <table class="report-table">
-                <thead><tr style="background:#1e6b3b; color:white;"><th>Bulan</th><th>Jumlah Transaksi</th><th>Total Pendapatan</th></tr></thead>
-                <tbody>
-                    ${Object.entries(monthlyData).map(([month, data]) => `
-                        <tr><td>${month}</td><td>${data.count}</td><td>${formatRupiah(data.total)}</td></tr>
-                    `).join('') || '<tr><td colspan="3">Belum ada data</td></tr>'}
-                </tbody>
-            </table>
-        </div>
-        
-        <div class="card">
-            <h2>📋 DETAIL TRANSAKSI</h2>
-            <div style="overflow-x:auto;">
-                <table class="report-table">
-                    <thead><tr style="background:#1e6b3b; color:white;">
-                        <th>Tanggal</th><th>Pembeli</th><th>Kursus</th><th>Jumlah</th>
-                    </tr></thead>
-                    <tbody>
-                        ${(sales || []).map(s => `
-                            <tr>
-                                <td>${new Date(s.created_at).toLocaleDateString('id-ID')}</td>
-                                <td>${s.user_name || '-'}</td>
-                                <td>${s.course_title || '-'}</td>
-                                <td>${formatRupiah(s.final_amount || s.amount)}</td>
-                            </tr>
-                        `).join('') || '<tr><td colspan="4">Belum ada transaksi</td></tr>'}
-                    </tbody>
-                </table>
-            </div>
-            <button id="exportSalesBtn" class="btn-success" style="margin-top:15px;">📥 Export CSV</button>
-            <button id="backBtn" class="btn-back">Kembali</button>
-        </div>
-    `;
-    
-    document.getElementById("adminContent").innerHTML = html;
-    
-    document.getElementById("backBtn").onclick = () => renderAdminDashboard();
-    
-    document.getElementById("exportSalesBtn").onclick = () => {
-        let csvRows = [["Tanggal", "Pembeli", "Kursus", "Jumlah"]];
-        for (const s of sales || []) {
-            csvRows.push([
-                new Date(s.created_at).toLocaleDateString('id-ID'),
-                s.user_name || '-',
-                s.course_title || '-',
-                s.final_amount || s.amount
-            ]);
-        }
-        let csvContent = csvRows.map(row => row.join(",")).join("\n");
-        let blob = new Blob(["\uFEFF" + csvContent], { type: "text/csv" });
-        let a = document.createElement("a");
-        a.href = URL.createObjectURL(blob);
-        a.download = `laporan_penjualan_${new Date().toISOString().slice(0,10)}.csv`;
-        a.click();
-        URL.revokeObjectURL(a.href);
-        alert("✅ Laporan penjualan diexport!");
-    };
-}
 async function renderPromoManager() {
     // Ambil data promo dari database
     const { data: promos, error } = await supabaseClient
@@ -3992,6 +3858,1100 @@ async function renderResellerInfo() {
         renderResellerInfo();
     };
 }
+// ======================== CHART HELPERS (SVG, tanpa library) ========================
+function shortRp(n) {
+    n = Number(n) || 0;
+    if (n >= 1e9) return (n / 1e9).toFixed(1).replace('.0', '') + ' M';
+    if (n >= 1e6) return (n / 1e6).toFixed(1).replace('.0', '') + ' jt';
+    if (n >= 1e3) return Math.round(n / 1e3) + ' rb';
+    return String(Math.round(n));
+}
+function monthlySeries(items, n = 12) {
+    const now = new Date(), map = {}, out = [];
+    for (let i = n - 1; i >= 0; i--) {
+        const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+        const k = d.getFullYear() + '-' + d.getMonth();
+        map[k] = { label: d.toLocaleDateString('id-ID', { month: 'short', year: '2-digit' }), value: 0 };
+        out.push(map[k]);
+    }
+    items.forEach(it => { const k = it.date.getFullYear() + '-' + it.date.getMonth(); if (map[k]) map[k].value += it.amount; });
+    return out;
+}
+function dailySeries(items, n = 30) {
+    const now = new Date(), map = {}, out = [];
+    const key = d => d.getFullYear() + '-' + d.getMonth() + '-' + d.getDate();
+    for (let i = n - 1; i >= 0; i--) {
+        const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+        map[key(d)] = { label: d.getDate() + '/' + (d.getMonth() + 1), value: 0 };
+        out.push(map[key(d)]);
+    }
+    items.forEach(it => { const k = key(it.date); if (map[k]) map[k].value += it.amount; });
+    return out;
+}
+function svgBarChart(items, color = '#1e6b3b') {
+    const W = 640, H = 260, l = 52, r = 12, t = 20, b = 40;
+    const max = Math.max(1, ...items.map(i => i.value));
+    const iw = W - l - r, ih = H - t - b, bw = iw / Math.max(items.length, 1);
+    let g = '';
+    for (let k = 0; k <= 4; k++) {
+        const y = t + ih - ih * k / 4;
+        g += `<line x1="${l}" x2="${W - r}" y1="${y}" y2="${y}" stroke="currentColor" stroke-opacity="0.12"/>` +
+             `<text x="${l - 6}" y="${y + 4}" text-anchor="end" font-size="10" fill="currentColor" fill-opacity="0.7">${shortRp(max * k / 4)}</text>`;
+    }
+    items.forEach((it, i) => {
+        const h = ih * it.value / max, x = l + i * bw + bw * 0.15, w = bw * 0.7, y = t + ih - h;
+        g += `<rect x="${x}" y="${y}" width="${w}" height="${Math.max(h, 0)}" rx="4" fill="${color}"><title>${escapeHtml(it.label)}: ${formatRupiah(it.value)}</title></rect>`;
+        g += `<text x="${x + w / 2}" y="${H - b + 16}" text-anchor="middle" font-size="10" fill="currentColor" fill-opacity="0.8">${escapeHtml(it.label)}</text>`;
+        if (it.value > 0 && items.length <= 12) g += `<text x="${x + w / 2}" y="${y - 4}" text-anchor="middle" font-size="9" fill="currentColor">${shortRp(it.value)}</text>`;
+    });
+    return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;color:var(--text-color);">${g}</svg>`;
+}
+function svgLineChart(pts, color = '#e76f51') {
+    const W = 640, H = 240, l = 52, r = 14, t = 16, b = 34;
+    const max = Math.max(1, ...pts.map(p => p.value)), n = pts.length;
+    const iw = W - l - r, ih = H - t - b;
+    const x = i => l + (n <= 1 ? 0 : iw * i / (n - 1)), y = v => t + ih - ih * v / max;
+    let g = '';
+    for (let k = 0; k <= 4; k++) {
+        const yy = t + ih - ih * k / 4;
+        g += `<line x1="${l}" x2="${W - r}" y1="${yy}" y2="${yy}" stroke="currentColor" stroke-opacity="0.12"/>` +
+             `<text x="${l - 6}" y="${yy + 4}" text-anchor="end" font-size="10" fill="currentColor" fill-opacity="0.7">${shortRp(max * k / 4)}</text>`;
+    }
+    const path = pts.map((p, i) => (i ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(p.value).toFixed(1)).join(' ');
+    g += `<path d="${path} L${x(n - 1).toFixed(1)} ${t + ih} L${x(0).toFixed(1)} ${t + ih} Z" fill="${color}" fill-opacity="0.15"/>`;
+    g += `<path d="${path}" fill="none" stroke="${color}" stroke-width="2.5" stroke-linejoin="round"/>`;
+    const step = Math.max(1, Math.ceil(n / 6));
+    pts.forEach((p, i) => {
+        if (p.value > 0) g += `<circle cx="${x(i)}" cy="${y(p.value)}" r="3" fill="${color}"><title>${escapeHtml(p.label)}: ${formatRupiah(p.value)}</title></circle>`;
+        if (i % step === 0) g += `<text x="${x(i)}" y="${H - b + 16}" text-anchor="middle" font-size="10" fill="currentColor" fill-opacity="0.8">${escapeHtml(p.label)}</text>`;
+    });
+    return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;color:var(--text-color);">${g}</svg>`;
+}
+function htmlHBars(items, color = '#1e6b3b') {
+    if (!items.length) return '<div class="alert-info">Belum ada data.</div>';
+    const max = Math.max(1, ...items.map(i => i.value));
+    return items.map(i => `
+        <div style="margin:10px 0;">
+            <div style="display:flex; justify-content:space-between; gap:10px; font-size:0.9rem;"><span>${escapeHtml(i.label)}</span><strong>${formatRupiah(i.value)}${i.extra ? ' <small style="font-weight:normal; opacity:0.7;">' + escapeHtml(i.extra) + '</small>' : ''}</strong></div>
+            <div style="background:rgba(128,128,128,0.2); border-radius:20px; height:12px; overflow:hidden;"><div style="width:${(i.value / max * 100).toFixed(1)}%; height:100%; background:${color}; border-radius:20px;"></div></div>
+        </div>`).join('');
+}
+function downloadCsv(rows, filename) {
+    const csv = rows.map(r => r.map(v => `"${String(v == null ? '' : v).replace(/"/g, '""')}"`).join(',')).join('\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(["\uFEFF" + csv], { type: 'text/csv' }));
+    a.download = filename; a.click(); URL.revokeObjectURL(a.href);
+}
+// Kecilkan gambar tanda tangan (tetap PNG transparan) agar ringan disimpan
+function fileToSignatureDataUrl(file, maxW = 600) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('Gagal membaca file'));
+        reader.onload = () => {
+            const img = new Image();
+            img.onerror = () => reject(new Error('File bukan gambar yang valid'));
+            img.onload = () => {
+                const scale = Math.min(1, maxW / img.width);
+                const c = document.createElement('canvas');
+                c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+                c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+                resolve(c.toDataURL('image/png'));
+            };
+            img.src = reader.result;
+        };
+        reader.readAsDataURL(file);
+    });
+}
+
+// ======================== TEACHER: DATA ========================
+async function loadTeacher() {
+    currentTeacher = null;
+    if (!currentUser) return null;
+    try {
+        const { data, error } = await supabaseClient.from('teachers').select('*').eq('user_id', currentUser.id).maybeSingle();
+        if (error || !data) return null;
+        currentTeacher = data;
+        currentTeacher.assignments = [];
+        if (data.status === 'approved') {
+            const { data: tc } = await supabaseClient.from('teacher_courses').select('course_id, share_percent').eq('teacher_id', currentUser.id);
+            currentTeacher.assignments = (tc || []).map(a => ({ course_id: Number(a.course_id), share_percent: Number(a.share_percent) || 0 }));
+        }
+    } catch (e) { console.warn('loadTeacher:', e); }
+    return currentTeacher;
+}
+function getTeacherCourses() {
+    const ids = (currentTeacher?.assignments || []).map(a => a.course_id);
+    return coursesData.filter(c => ids.includes(Number(c.id)));
+}
+function teacherShareOf(courseId) {
+    return (currentTeacher?.assignments || []).find(a => a.course_id === Number(courseId))?.share_percent || 0;
+}
+// Hitung bagian pengajar dari tiap transaksi (bundle dibagi proporsional harga kursus)
+async function getTeacherShares() {
+    const { data, error } = await supabaseClient.rpc('teacher_sales');
+    if (error) return { error, shares: [] };
+    return { shares: computeTeacherShares(data || []) };
+}
+async function getTeacherBalance(shares) {
+    const { data: pays } = await supabaseClient.from('withdraw_requests').select('*')
+        .eq('user_id', currentUser.id).eq('type', 'teacher_share').order('created_at', { ascending: false });
+    const list = pays || [];
+    const earned = shares.reduce((s, x) => s + x.share, 0);
+    const paid = list.filter(p => p.status === 'approved').reduce((s, p) => s + p.amount, 0);
+    const pending = list.filter(p => p.status === 'pending').reduce((s, p) => s + p.amount, 0);
+    return { earned, paid, pending, available: Math.max(0, earned - paid - pending), list };
+}
+
+// ======================== TEACHER: DAFTAR & LOGIN ========================
+function renderTeacherRegister() {
+    document.getElementById("appRoot").innerHTML = `<div class="card"><h2>👨‍🏫 Daftar Sebagai Pengajar</h2>
+        <div class="alert-info">Pendaftaran pengajar harus disetujui admin. Setelah disetujui, admin akan menugaskan kursus & persentase bagi hasil untuk Anda.</div>
+        <form id="teacherRegForm">
+            <div class="form-group"><label>Nama Lengkap (beserta gelar)</label><input type="text" id="trName" required></div>
+            <div class="form-group"><label>Email</label><input type="email" id="trEmail" required></div>
+            <div class="form-group"><label>Password (min 6 karakter)</label><input type="password" id="trPass" required minlength="6"></div>
+            <div class="form-group"><label>No WhatsApp</label><input type="text" id="trPhone" required></div>
+            <div class="form-group"><label>Bidang keahlian / pengalaman mengajar</label><textarea id="trBio" rows="3" required></textarea></div>
+            <div class="form-group"><label>📄 Surat Perjanjian Kerja Sama (baca sampai selesai)</label>
+                <div style="max-height:300px; overflow:auto; border:1px solid rgba(128,128,128,0.4); border-radius:10px; padding:12px; font-size:0.88rem; line-height:1.55;">${teacherAgreementHtml()}</div></div>
+            <div class="form-group"><label>Tanda tangan elektronik — ketik ulang nama lengkap Anda</label><input type="text" id="trSign" required placeholder="Sama persis dengan nama di atas"></div>
+            <div class="checkbox-group"><input type="checkbox" id="trAgree" required> <label>Saya telah membaca dan menyetujui seluruh isi Surat Perjanjian Kerja Sama di atas</label></div>
+            <button type="submit" class="btn-success">Kirim Pendaftaran</button>
+            <button type="button" class="btn-back" onclick="window.location.hash='#landing'">Kembali</button>
+            <button type="button" class="btn-outline" onclick="window.location.hash='#teacher-login'">Sudah punya akun pengajar</button>
+        </form></div>`;
+    document.getElementById("teacherRegForm").onsubmit = async (e) => {
+        e.preventDefault();
+        const btn = e.target.querySelector('button[type="submit"]');
+        btn.disabled = true; btn.textContent = "Mengirim...";
+        const email = document.getElementById("trEmail").value.trim();
+        if (document.getElementById("trSign").value.trim().toLowerCase() !== document.getElementById("trName").value.trim().toLowerCase()) {
+            alert("Tanda tangan elektronik harus sama dengan nama lengkap Anda."); btn.disabled = false; btn.textContent = "Kirim Pendaftaran"; return; }
+        const meta = { full_name: document.getElementById("trName").value.trim(), phone: document.getElementById("trPhone").value.trim(),
+            bio: document.getElementById("trBio").value.trim(), role: 'teacher', status: 'pending',
+            agreement_version: AGREEMENT_VERSION, agreed_at: new Date().toISOString(), esign: document.getElementById("trSign").value.trim() };
+        const { data, error } = await supabaseClient.auth.signUp({ email, password: document.getElementById("trPass").value, options: { data: meta } });
+        if (error) { alert("Registrasi gagal: " + error.message); btn.disabled = false; btn.textContent = "Kirim Pendaftaran"; return; }
+        // Jika langsung punya sesi (tanpa konfirmasi email), pastikan baris teachers ada, lalu keluar
+        if (data?.session && data?.user) {
+            await supabaseClient.from('teachers').upsert({ user_id: data.user.id, full_name: meta.full_name, email, phone: meta.phone, bio: meta.bio, status: 'pending', agreement_version: meta.agreement_version, agreed_at: meta.agreed_at, esign: meta.esign }, { onConflict: 'user_id', ignoreDuplicates: true });
+            await supabaseClient.auth.signOut();
+        }
+        alert("✅ Pendaftaran pengajar terkirim! Tunggu persetujuan admin, lalu login lewat halaman Login Pengajar.");
+        window.location.hash = "#teacher-login";
+    };
+}
+
+function renderTeacherLogin() {
+    document.getElementById("appRoot").innerHTML = `<div class="card"><h2>👨‍🏫 Login Pengajar</h2>
+        <form id="teacherLoginForm">
+            <div class="form-group"><label>Email</label><input type="email" id="tlEmail" required></div>
+            <div class="form-group"><label>Password</label><input type="password" id="tlPass" required></div>
+            <button type="submit">Login</button>
+            <button type="button" onclick="window.location.hash='#register-teacher'" class="btn-outline">Daftar Pengajar</button>
+            <button type="button" onclick="window.location.hash='#forgot-password'" style="background:none;color:var(--secondary);">Lupa Password?</button>
+            <button type="button" onclick="window.location.hash='#landing'" class="btn-back">Kembali</button>
+        </form></div>`;
+    document.getElementById("teacherLoginForm").onsubmit = async (e) => {
+        e.preventDefault();
+        const btn = e.target.querySelector('button[type="submit"]');
+        btn.disabled = true; btn.textContent = "Memproses...";
+        const { data, error } = await supabaseClient.auth.signInWithPassword({ email: document.getElementById("tlEmail").value.trim(), password: document.getElementById("tlPass").value });
+        const fail = async (msg) => { alert(msg); await supabaseClient.auth.signOut(); currentUser = null; currentTeacher = null; btn.disabled = false; btn.textContent = "Login"; };
+        if (error) { alert("Login gagal: " + error.message); btn.disabled = false; btn.textContent = "Login"; return; }
+        currentUser = data.user;
+        await loadTeacher();
+        if (!currentTeacher) return fail("Akun ini tidak terdaftar sebagai pengajar.");
+        if (currentTeacher.status === 'pending') return fail("Pendaftaran pengajar Anda belum disetujui admin. Silakan tunggu verifikasi.");
+        if (currentTeacher.status !== 'approved') return fail("Akun pengajar Anda tidak aktif. Hubungi admin.");
+        window.location.hash = "#teacher-dashboard";
+    };
+}
+
+// ======================== TEACHER: DASHBOARD ========================
+async function renderTeacherDashboard(tab = 'overview') {
+    panelMode = 'teacher';
+    await loadTeacher();
+    if (!currentTeacher || currentTeacher.status !== 'approved') { window.location.hash = "#teacher-login"; return; }
+    await loadAppSettings();
+    await loadCourses(true);
+    const tabs = [['overview', '📊 Penjualan & Bagi Hasil'], ['courses', '✏️ Edit Kursus'], ['signature', '🖊️ Tanda Tangan'], ['practical', '📝 Nilai Praktik'], ['live', '🎥 Live Session'], ['payout', '💸 Pencairan']];
+    document.getElementById("appRoot").innerHTML = `
+        <div class="tabs">
+            ${tabs.map(([k, l]) => `<div class="tab ${tab === k ? 'active' : ''}" data-t="${k}">${l}</div>`).join('')}
+            <div class="tab" id="teacherLogoutTab">Logout</div>
+        </div>
+        <div class="card" style="padding:15px 25px;">
+            <strong>👨‍🏫 ${escapeHtml(currentTeacher.full_name || 'Pengajar')}</strong>
+            <div style="font-size:0.9rem; opacity:0.8;">Kursus diajar: ${getTeacherCourses().map(c => escapeHtml(c.title) + ' (' + teacherShareOf(c.id) + '%)').join(', ') || 'Belum ada — admin akan menugaskan kursus untuk Anda.'}</div>
+        </div>
+        <div id="adminContent"></div>`;
+    document.querySelectorAll('.tab[data-t]').forEach(el => { el.onclick = () => renderTeacherDashboard(el.getAttribute('data-t')); });
+    document.getElementById("teacherLogoutTab").onclick = async () => { await supabaseClient.auth.signOut(); currentUser = null; currentTeacher = null; window.location.hash = "#landing"; };
+    const box = document.getElementById("adminContent");
+    if (tab !== 'overview' && getTeacherCourses().length === 0 && tab !== 'payout' && tab !== 'live') {
+        box.innerHTML = '<div class="card"><div class="alert-warning">Anda belum ditugaskan ke kursus mana pun. Hubungi admin.</div></div>'; return;
+    }
+    if (tab === 'overview') await renderTeacherOverview();
+    else if (tab === 'courses') await renderCourseUIEditor();
+    else if (tab === 'signature') renderTeacherSignature();
+    else if (tab === 'practical') await renderTeacherPractical();
+    else if (tab === 'live') await renderTeacherLive();
+    else if (tab === 'payout') await renderTeacherPayout();
+}
+
+async function renderTeacherSignature() {
+    const box = document.getElementById("adminContent");
+    const sig = currentTeacher.signature || '';
+    box.innerHTML = `<div class="card"><h2>🖊️ Tanda Tangan pada Sertifikat</h2>
+        <div class="alert-info">Nama dan tanda tangan ini akan tampil di sertifikat peserta pada semua kursus yang Anda ajar.</div>
+        <form id="sigForm">
+            <div class="form-group"><label>Nama pada Sertifikat</label><input type="text" id="sigName" value="${escapeHtml(currentTeacher.full_name || '')}" required></div>
+            <div class="form-group"><label>Tanda Tangan (PNG/JPG)</label>
+                <div style="border:2px dashed #ddd; border-radius:12px; padding:15px; text-align:center;">
+                    <div id="sigPreview">${sig ? `<img src="${sig}" style="max-height:90px; max-width:240px; object-fit:contain; background:white; border-radius:8px; padding:4px;">` : '<span style="color:#999;">Belum ada tanda tangan</span>'}</div>
+                    <input type="file" id="sigFile" accept="image/*" style="display:none;">
+                    <button type="button" class="btn-primary" onclick="document.getElementById('sigFile').click()" style="margin-top:10px;">📷 Upload Tanda Tangan</button>
+                </div>
+                <input type="hidden" id="sigData" value="">
+            </div>
+            <div class="alert-warning">💡 Gunakan foto tanda tangan di kertas putih atau PNG latar transparan.</div>
+            <button type="submit" class="btn-success">💾 Simpan</button>
+        </form></div>`;
+    document.getElementById("sigFile").onchange = async (e) => {
+        const f = e.target.files[0]; if (!f) return;
+        try {
+            const url = await fileToSignatureDataUrl(f);
+            document.getElementById("sigData").value = url;
+            document.getElementById("sigPreview").innerHTML = `<img src="${url}" style="max-height:90px; max-width:240px; object-fit:contain; background:white; border-radius:8px; padding:4px;">`;
+        } catch (err) { alert(err.message); }
+    };
+    document.getElementById("sigForm").onsubmit = async (e) => {
+        e.preventDefault();
+        const btn = e.target.querySelector('button[type="submit"]'); btn.disabled = true; btn.textContent = "Menyimpan...";
+        try {
+            const name = document.getElementById("sigName").value.trim();
+            const newSig = document.getElementById("sigData").value || sig;
+            const { error } = await supabaseClient.from('teachers').update({ full_name: name, signature: newSig }).eq('user_id', currentUser.id);
+            if (error) throw error;
+            for (const c of getTeacherCourses()) {
+                const upd = { teacher_name: name }; if (newSig) upd.teacher_signature = newSig;
+                const { error: ce } = await supabaseClient.from('courses').update(upd).eq('id', c.id);
+                if (ce) throw ce;
+            }
+            await CacheDB.delete('courses');
+            alert("✅ Nama & tanda tangan tersimpan dan diterapkan ke sertifikat kursus Anda.");
+            renderTeacherDashboard('signature');
+        } catch (err) { alert("❌ Gagal: " + err.message); btn.disabled = false; btn.textContent = "💾 Simpan"; }
+    };
+}
+
+async function renderTeacherPractical() {
+    const box = document.getElementById("adminContent");
+    const mine = getTeacherCourses();
+    box.innerHTML = `<div class="card"><h2>📝 Input Nilai Praktik</h2>
+        <form id="tpForm">
+            <div class="form-group"><label>Kursus</label><select id="tpCourse" required><option value="">-- Pilih Kursus --</option>${mine.map(c => `<option value="${c.id}">${escapeHtml(c.title)}</option>`).join('')}</select></div>
+            <div class="form-group"><label>Peserta</label><select id="tpUser" required disabled><option value="">-- Pilih kursus dulu --</option></select></div>
+            <div class="form-group"><label>Materi</label><select id="tpLesson" required disabled><option value="">-- Pilih kursus dulu --</option></select></div>
+            <div class="form-group"><label>Nilai Praktik (0-100)</label><input type="number" id="tpScore" min="0" max="100" required></div>
+            <div class="form-group"><label>Catatan (opsional)</label><textarea id="tpNotes" rows="2"></textarea></div>
+            <button type="submit" class="btn-success">💾 Simpan Nilai</button>
+        </form></div>
+        <div class="card"><h3>📋 Nilai yang Sudah Diinput</h3><div id="tpList"><div class="alert-info">Pilih kursus untuk melihat daftar.</div></div></div>`;
+    let students = [];
+    const loadList = async (courseId) => {
+        const list = document.getElementById("tpList");
+        const { data: sc, error } = await supabaseClient.from('practical_scores').select('*').eq('course_id', courseId).order('created_at', { ascending: false });
+        if (error) { list.innerHTML = `<div class="alert-danger">${escapeHtml(error.message)}</div>`; return; }
+        const course = coursesData.find(c => c.id == courseId);
+        list.innerHTML = (sc || []).length ? `<div style="overflow-x:auto;"><table class="report-table"><thead><tr><th>Peserta</th><th>Materi</th><th>Nilai</th><th>Catatan</th><th>Tanggal</th></tr></thead><tbody>
+            ${sc.map(s => `<tr><td>${escapeHtml(students.find(u => u.user_id === s.user_id)?.full_name || s.user_id.substring(0, 8))}</td>
+            <td>${escapeHtml(course?.lessons?.[s.lesson_id]?.title || 'Materi ' + (s.lesson_id + 1))}</td>
+            <td style="font-weight:bold; color:${s.score >= 70 ? '#27ae60' : '#e74c3c'};">${s.score}/100</td><td>${escapeHtml(s.notes || '-')}</td>
+            <td>${new Date(s.created_at).toLocaleDateString('id-ID')}</td></tr>`).join('')}</tbody></table></div>` : '<div class="alert-info">Belum ada nilai praktik untuk kursus ini.</div>';
+    };
+    document.getElementById("tpCourse").onchange = async (e) => {
+        const id = e.target.value, uSel = document.getElementById("tpUser"), lSel = document.getElementById("tpLesson");
+        if (!id) { uSel.disabled = lSel.disabled = true; return; }
+        const course = coursesData.find(c => c.id == id);
+        lSel.innerHTML = '<option value="">-- Pilih Materi --</option>' + (course.lessons || []).map((l, i) => `<option value="${i}">${i + 1}. ${escapeHtml(l.title)}</option>`).join('');
+        lSel.disabled = false;
+        uSel.innerHTML = '<option value="">Memuat peserta...</option>';
+        const { data, error } = await supabaseClient.rpc('teacher_students', { p_course: Number(id) });
+        students = error ? [] : (data || []);
+        uSel.innerHTML = '<option value="">-- Pilih Peserta --</option>' + students.map(s => `<option value="${s.user_id}">${escapeHtml(s.full_name || s.user_id)}</option>`).join('');
+        uSel.disabled = false;
+        if (error) alert("Gagal memuat peserta: " + error.message);
+        await loadList(id);
+    };
+    document.getElementById("tpForm").onsubmit = async (e) => {
+        e.preventDefault();
+        const courseId = parseInt(document.getElementById("tpCourse").value), score = parseInt(document.getElementById("tpScore").value);
+        const { error } = await supabaseClient.from('practical_scores').upsert({
+            user_id: document.getElementById("tpUser").value, course_id: courseId, lesson_id: parseInt(document.getElementById("tpLesson").value),
+            score, notes: document.getElementById("tpNotes").value
+        }, { onConflict: 'user_id,course_id,lesson_id' });
+        if (error) { alert("❌ Gagal: " + error.message); return; }
+        alert("✅ Nilai praktik tersimpan!");
+        document.getElementById("tpScore").value = ""; document.getElementById("tpNotes").value = "";
+        await loadList(courseId);
+    };
+}
+
+async function renderTeacherPayout() {
+    const box = document.getElementById("adminContent");
+    box.innerHTML = '<div class="card"><div class="alert-info">Memuat...</div></div>';
+    const { shares, error } = await getTeacherShares();
+    if (error) { box.innerHTML = `<div class="card"><div class="alert-warning">${escapeHtml(error.message)}</div></div>`; return; }
+    const bal = await getTeacherBalance(shares);
+    const st = { pending: ['⏳ Diproses', '#f39c12'], approved: ['✅ Sudah dibayar', '#27ae60'], rejected: ['❌ Ditolak', '#e74c3c'] };
+    box.innerHTML = `<div class="card"><h2>💸 Pencairan Bagi Hasil</h2>
+        <div class="stats-grid">
+            <div class="stat-card"><div class="stat-number" style="font-size:1.3rem;">${formatRupiah(bal.earned)}</div><div>Total Bagi Hasil</div></div>
+            <div class="stat-card"><div class="stat-number" style="font-size:1.3rem;">${formatRupiah(bal.paid)}</div><div>Sudah Dicairkan</div></div>
+            <div class="stat-card"><div class="stat-number" style="font-size:1.3rem;">${formatRupiah(bal.pending)}</div><div>Sedang Diproses</div></div>
+            <div class="stat-card"><div class="stat-number" style="font-size:1.3rem; color:#27ae60;">${formatRupiah(bal.available)}</div><div>Bisa Dicairkan</div></div>
+        </div>
+        <div class="alert-info" style="margin-top:15px;">Minimal pencairan ${formatRupiah(MIN_COMMISSION_PAYOUT)}. Admin mentransfer manual ke rekening/e-wallet Anda.</div>
+        ${bal.available >= MIN_COMMISSION_PAYOUT ? `<form id="tPayoutForm">
+            <div class="form-group"><label>Jumlah (Rp)</label><input type="number" id="tpAmount" min="${MIN_COMMISSION_PAYOUT}" max="${bal.available}" value="${bal.available}" required></div>
+            <div class="form-group"><label>Bank / E-Wallet</label><input type="text" id="tpBank" required placeholder="BRI / DANA / GoPay"></div>
+            <div class="form-group"><label>No. Rekening / HP</label><input type="text" id="tpAcc" required></div>
+            <div class="form-group"><label>Atas Nama</label><input type="text" id="tpName" required></div>
+            <button type="submit" class="btn-success">Ajukan Pencairan</button></form>` : '<p>Saldo yang bisa dicairkan belum mencapai minimal.</p>'}
+        ${bal.list.length ? `<h4 style="margin-top:20px;">Riwayat Pencairan</h4><div style="overflow-x:auto;"><table class="report-table"><thead><tr><th>Tanggal</th><th>Jumlah</th><th>Tujuan</th><th>Status</th></tr></thead><tbody>
+            ${bal.list.map(p => { const s = st[p.status] || [p.status, '#888']; return `<tr><td>${new Date(p.created_at).toLocaleDateString('id-ID')}</td><td>${formatRupiah(p.amount)}</td><td>${escapeHtml((p.bank_name || '').toUpperCase())} ${escapeHtml(p.bank_account || '')}</td><td style="color:${s[1]}; font-weight:bold;">${s[0]}</td></tr>`; }).join('')}</tbody></table></div>` : ''}
+        </div>`;
+    const f = document.getElementById("tPayoutForm");
+    if (f) f.onsubmit = async (e) => {
+        e.preventDefault();
+        const amount = parseInt(document.getElementById("tpAmount").value);
+        if (!amount || amount < MIN_COMMISSION_PAYOUT || amount > bal.available) { alert("Jumlah tidak valid."); return; }
+        const { error: err } = await supabaseClient.from('withdraw_requests').insert({
+            user_id: currentUser.id, amount, type: 'teacher_share', bank_name: document.getElementById("tpBank").value.trim(),
+            bank_account: document.getElementById("tpAcc").value.trim(), notes: 'Nama: ' + document.getElementById("tpName").value.trim(), status: 'pending'
+        });
+        if (err) { alert("❌ Gagal: " + err.message); return; }
+        alert("✅ Pengajuan terkirim. Admin akan mentransfer ke rekening Anda.");
+        renderTeacherPayout();
+    };
+}
+
+// ======================== EDIT KURSUS (KHUSUS TEACHER) ========================
+async function renderCourseUIEditor() {
+    if (panelMode !== 'teacher') return renderCourseManager();
+    const mine = getTeacherCourses();
+    document.getElementById("adminContent").innerHTML = `<div class="card"><h2>✏️ Edit Kursus yang Anda Ajar</h2>
+        <div class="alert-info">Anda dapat mengubah info, materi, video, dan quiz. Harga dan penghapusan kursus hanya oleh admin.</div>
+        <div class="course-grid">${mine.map(c => `<div class="course-card"><div class="course-icon">${c.icon || '📚'}</div><div class="course-title">${escapeHtml(c.title)}</div>
+            <div style="font-size:0.85rem;">${(c.lessons || []).length} materi</div>
+            <button class="edit-course-info" data-id="${c.id}" style="background:#27ae60;">Edit Info & Grup</button>
+            <button class="edit-lessons" data-id="${c.id}" style="background:#3498db;">Edit Materi</button></div>`).join('')}</div></div>`;
+    document.querySelectorAll(".edit-course-info").forEach(btn => { btn.onclick = () => { editingCourseId = btn.getAttribute("data-id"); renderEditCourseInfo(); }; });
+    document.querySelectorAll(".edit-lessons").forEach(btn => { btn.onclick = () => { editingCourseId = btn.getAttribute("data-id"); renderLessonsManager(); }; });
+}
+
+// ======================== ADMIN: KELOLA KURSUS (tambah/hapus/pengajar) ========================
+async function renderCourseManager() {
+    panelMode = 'admin';
+    await loadCourses(true);
+    const [{ data: tcs }, { data: ts }] = await Promise.all([
+        supabaseClient.from('teacher_courses').select('*'), supabaseClient.from('teachers').select('user_id, full_name')]);
+    const tname = {}; (ts || []).forEach(t => tname[t.user_id] = t.full_name);
+    document.getElementById("adminContent").innerHTML = `<div class="card"><h2>📚 Kelola Kursus</h2>
+        <div class="alert-info">Admin dapat menambah/menghapus kursus dan menugaskan pengajar. Isi & materi kursus diedit oleh pengajar masing-masing.</div>
+        <button id="addCourseBtn" class="btn-success">➕ Tambah Kursus Baru</button>
+        <div class="course-grid" style="margin-top:15px;">${coursesData.map(c => {
+            const asg = (tcs || []).filter(a => Number(a.course_id) === Number(c.id));
+            return `<div class="course-card"><div class="course-icon">${c.icon || '📚'}</div><div class="course-title">${escapeHtml(c.title)}</div>
+            <div style="font-size:0.85rem;">${formatRupiah(c.price)} • ${(c.lessons || []).length} materi</div>
+            <div style="font-size:0.85rem; margin:8px 0;">👨‍🏫 ${asg.length ? asg.map(a => escapeHtml(tname[a.teacher_id] || '?') + ' (' + a.share_percent + '%)').join(', ') : '<em>Belum ada pengajar</em>'}</div>
+            <button class="assign-teacher" data-id="${c.id}" style="background:#3498db;">👨‍🏫 Atur Pengajar</button>
+            <button class="delete-course-btn" data-id="${c.id}" style="background:#e74c3c;">🗑️ Hapus</button></div>`;
+        }).join('')}</div>
+        <button id="backBtn" class="btn-back">Kembali</button></div>`;
+    document.getElementById("backBtn").onclick = () => renderAdminDashboard();
+    document.getElementById("addCourseBtn").onclick = () => renderAddCourseForm();
+    document.querySelectorAll(".assign-teacher").forEach(b => b.onclick = () => renderCourseTeachers(parseInt(b.getAttribute("data-id"))));
+    document.querySelectorAll(".delete-course-btn").forEach(btn => {
+        btn.onclick = async () => {
+            const id = parseInt(btn.getAttribute("data-id")), course = coursesData.find(c => c.id === id);
+            if (!confirm(`Hapus kursus "${course?.title}"? Tindakan ini tidak bisa dibatalkan!`)) return;
+            await supabaseClient.from('teacher_courses').delete().eq('course_id', id);
+            const { error } = await supabaseClient.from('courses').delete().eq('id', id);
+            if (error) { alert("Gagal hapus: " + error.message); return; }
+            await CacheDB.delete('courses'); await loadCourses(true);
+            alert("✅ Kursus berhasil dihapus!"); renderCourseManager();
+        };
+    });
+}
+
+async function renderCourseTeachers(courseId) {
+    const course = coursesData.find(c => c.id === courseId);
+    const [{ data: tcs }, { data: ts }] = await Promise.all([
+        supabaseClient.from('teacher_courses').select('*').eq('course_id', courseId),
+        supabaseClient.from('teachers').select('*').eq('status', 'approved')]);
+    const assigned = tcs || [], teachers = ts || [];
+    const free = teachers.filter(t => !assigned.some(a => a.teacher_id === t.user_id));
+    document.getElementById("adminContent").innerHTML = `<div class="card"><h2>👨‍🏫 Pengajar: ${escapeHtml(course.title)}</h2>
+        <h3>Pengajar Saat Ini</h3>
+        ${assigned.length ? `<div style="overflow-x:auto;"><table class="report-table"><thead><tr><th>Pengajar</th><th>Bagi Hasil (%)</th><th>Aksi</th></tr></thead><tbody>
+        ${assigned.map(a => `<tr><td>${escapeHtml(teachers.find(t => t.user_id === a.teacher_id)?.full_name || a.teacher_id)}</td>
+            <td><input type="number" min="0" max="100" value="${a.share_percent}" class="pct-input" data-t="${a.teacher_id}" style="width:80px;"></td>
+            <td><button class="save-pct" data-t="${a.teacher_id}" style="background:#27ae60; padding:5px 12px;">Simpan</button>
+                <button class="rm-asg" data-t="${a.teacher_id}" style="background:#e74c3c; padding:5px 12px;">Lepas</button></td></tr>`).join('')}</tbody></table></div>` : '<div class="alert-warning">Belum ada pengajar.</div>'}
+        <h3 style="margin-top:20px;">Tugaskan Pengajar</h3>
+        ${free.length ? `<form id="asgForm" style="display:flex; gap:10px; flex-wrap:wrap; align-items:end;">
+            <div class="form-group" style="flex:2; min-width:200px; margin:0;"><label>Pengajar (sudah disetujui)</label><select id="asgTeacher">${free.map(t => `<option value="${t.user_id}">${escapeHtml(t.full_name || t.email)}</option>`).join('')}</select></div>
+            <div class="form-group" style="flex:1; min-width:120px; margin:0;"><label>Bagi hasil (%)</label><input type="number" id="asgPct" min="0" max="100" value="50" required></div>
+            <button type="submit" class="btn-success">➕ Tugaskan</button></form>` : '<div class="alert-info">Tidak ada pengajar lain yang tersedia. Setujui pendaftaran pengajar di dashboard admin.</div>'}
+        <div class="alert-info" style="margin-top:15px;">Bagi hasil = persentase dari jumlah yang dibayar pembeli untuk kursus ini.</div>
+        <button id="backBtn" class="btn-back">Kembali</button></div>`;
+    document.getElementById("backBtn").onclick = () => renderCourseManager();
+    document.querySelectorAll(".save-pct").forEach(b => b.onclick = async () => {
+        const tid = b.getAttribute("data-t"), pct = parseInt(document.querySelector(`.pct-input[data-t="${tid}"]`).value);
+        if (isNaN(pct) || pct < 0 || pct > 100) { alert("Persen harus 0-100"); return; }
+        const { error } = await supabaseClient.from('teacher_courses').update({ share_percent: pct }).eq('teacher_id', tid).eq('course_id', courseId);
+        alert(error ? "❌ " + error.message : "✅ Tersimpan"); renderCourseTeachers(courseId);
+    });
+    document.querySelectorAll(".rm-asg").forEach(b => b.onclick = async () => {
+        if (!confirm("Lepas pengajar dari kursus ini?")) return;
+        const { error } = await supabaseClient.from('teacher_courses').delete().eq('teacher_id', b.getAttribute("data-t")).eq('course_id', courseId);
+        if (error) alert("❌ " + error.message); renderCourseTeachers(courseId);
+    });
+    const f = document.getElementById("asgForm");
+    if (f) f.onsubmit = async (e) => {
+        e.preventDefault();
+        const tid = document.getElementById("asgTeacher").value, pct = parseInt(document.getElementById("asgPct").value);
+        if (isNaN(pct) || pct < 0 || pct > 100) { alert("Persen harus 0-100"); return; }
+        const { error } = await supabaseClient.from('teacher_courses').insert({ teacher_id: tid, course_id: courseId, share_percent: pct });
+        if (error) { alert("❌ " + error.message); return; }
+        // Isi nama/tanda tangan sertifikat bila kursus belum punya
+        const t = teachers.find(x => x.user_id === tid);
+        if (t && !(course.teacher_name || '').trim()) {
+            await supabaseClient.from('courses').update({ teacher_name: t.full_name || '', teacher_signature: t.signature || '' }).eq('id', courseId);
+            await CacheDB.delete('courses'); await loadCourses(true);
+        }
+        alert("✅ Pengajar ditugaskan"); renderCourseTeachers(courseId);
+    };
+}
+
+// ======================== ADMIN: MANAJEMEN PENGAJAR ========================
+async function renderTeacherManager() {
+    const box = document.getElementById("adminContent");
+    box.innerHTML = '<div class="card"><div class="alert-info">Memuat...</div></div>';
+    const [{ data: ts, error }, { data: tcs }] = await Promise.all([
+        supabaseClient.from('teachers').select('*').order('created_at', { ascending: false }), supabaseClient.from('teacher_courses').select('*')]);
+    if (error) { box.innerHTML = `<div class="card"><div class="alert-danger">${escapeHtml(error.message)}<br><small>Jalankan SQL migrasi terlebih dahulu.</small></div></div>`; return; }
+    const stLabel = { pending: ['⏳ Menunggu', '#f39c12'], approved: ['✅ Aktif', '#27ae60'], banned: ['🚫 Nonaktif', '#e74c3c'] };
+    box.innerHTML = `<div class="card"><h2>👨‍🏫 Manajemen Pengajar (${(ts || []).length})</h2>
+        <div style="overflow-x:auto;"><table class="report-table"><thead><tr><th>Nama</th><th>Kontak</th><th>Status</th><th>Kursus</th><th>Aksi</th></tr></thead><tbody>
+        ${(ts || []).map(t => { const s = stLabel[t.status] || [t.status, '#888']; const n = (tcs || []).filter(a => a.teacher_id === t.user_id).length; return `<tr>
+            <td><strong>${escapeHtml(t.full_name || '-')}</strong><br><small>${escapeHtml(t.bio || '')}</small><br><small style="color:#27ae60;">${t.agreed_at ? '📄 Perjanjian v' + escapeHtml(t.agreement_version || '-') + ' · ' + new Date(t.agreed_at).toLocaleDateString('id-ID') : '⚠️ Belum ada persetujuan perjanjian'}</small></td>
+            <td>${escapeHtml(t.email || '-')}<br>${escapeHtml(t.phone || '-')}</td>
+            <td style="color:${s[1]}; font-weight:bold;">${s[0]}</td><td style="text-align:center;">${n}</td>
+            <td>${t.status !== 'approved' ? `<button class="t-set" data-id="${t.user_id}" data-s="approved" style="background:#27ae60; padding:5px 10px;">Setujui</button>` : `<button class="t-set" data-id="${t.user_id}" data-s="banned" style="background:#f39c12; padding:5px 10px;">Nonaktifkan</button>`}
+                <button class="t-del" data-id="${t.user_id}" style="background:#e74c3c; padding:5px 10px;">Hapus</button></td></tr>`; }).join('') || '<tr><td colspan="5" style="text-align:center;">Belum ada pengajar</td></tr>'}
+        </tbody></table></div><button id="backBtn" class="btn-back" style="margin-top:12px;">Kembali</button></div>`;
+    document.getElementById("backBtn").onclick = () => renderAdminDashboard();
+    document.querySelectorAll(".t-set").forEach(b => b.onclick = async () => {
+        const { error: e } = await supabaseClient.from('teachers').update({ status: b.getAttribute("data-s") }).eq('user_id', b.getAttribute("data-id"));
+        if (e) alert("❌ " + e.message); renderTeacherManager();
+    });
+    document.querySelectorAll(".t-del").forEach(b => b.onclick = async () => {
+        if (!confirm("Hapus pengajar ini beserta penugasan kursusnya?")) return;
+        const id = b.getAttribute("data-id");
+        await supabaseClient.from('teacher_courses').delete().eq('teacher_id', id);
+        const { error: e } = await supabaseClient.from('teachers').delete().eq('user_id', id);
+        if (e) alert("❌ " + e.message); renderTeacherManager();
+    });
+}
+
+// ======================== ADMIN: LAPORAN PENJUALAN (grafik & statistik) ========================
+async function renderSalesReport() {
+    const box = document.getElementById("adminContent");
+    box.innerHTML = '<div class="card"><div class="alert-info">Memuat laporan...</div></div>';
+    const { data: raw } = await supabaseClient.from('sales_transactions').select('*').order('created_at', { ascending: false });
+    let sales = (raw || []).map(s => ({ date: new Date(s.created_at), user_name: s.user_name || '-', course_title: s.course_title || '-', amount: Number(s.final_amount || s.amount) || 0 }));
+    if (!sales.length) {
+        const { data: profiles } = await supabaseClient.from('profiles').select('*').eq('status', 'approved');
+        for (const p of profiles || []) for (const cid of (p.purchased_courses || [])) {
+            const c = coursesData.find(x => x.id === cid);
+            if (c) sales.push({ date: new Date(p.created_at || Date.now()), user_name: p.full_name || '-', course_title: c.title, amount: Number(p.price_paid) || (p.is_bundle ? 800000 : c.price) });
+        }
+        sales.sort((a, b) => b.date - a.date);
+    }
+    const total = sales.reduce((s, x) => s + x.amount, 0), n = sales.length, avg = n ? total / n : 0;
+    const now = new Date(), prev = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    const inMonth = (d, ref) => d.getMonth() === ref.getMonth() && d.getFullYear() === ref.getFullYear();
+    const thisM = sales.filter(x => inMonth(x.date, now)).reduce((s, x) => s + x.amount, 0);
+    const lastM = sales.filter(x => inMonth(x.date, prev)).reduce((s, x) => s + x.amount, 0);
+    const growth = lastM > 0 ? ((thisM - lastM) / lastM * 100) : null;
+    const last30 = sales.filter(x => (now - x.date) <= 30 * 86400000).reduce((s, x) => s + x.amount, 0);
+    const byCourse = {}, byBuyer = {};
+    sales.forEach(x => {
+        byCourse[x.course_title] = byCourse[x.course_title] || { value: 0, count: 0 }; byCourse[x.course_title].value += x.amount; byCourse[x.course_title].count++;
+        byBuyer[x.user_name] = (byBuyer[x.user_name] || 0) + x.amount;
+    });
+    const courseItems = Object.entries(byCourse).map(([k, v]) => ({ label: k, value: v.value, extra: v.count + ' transaksi · ' + (total ? (v.value / total * 100).toFixed(1) : 0) + '%' })).sort((a, b) => b.value - a.value);
+    const buyerItems = Object.entries(byBuyer).map(([k, v]) => ({ label: k, value: v })).sort((a, b) => b.value - a.value).slice(0, 5);
+    const series = sales.map(x => ({ date: x.date, amount: x.amount }));
+    box.innerHTML = `
+        <div class="card"><h2>📊 LAPORAN PENJUALAN</h2>
+            <div class="stats-grid">
+                <div class="stat-card"><div class="stat-number">${n}</div><div>Total Transaksi</div></div>
+                <div class="stat-card"><div class="stat-number" style="font-size:1.3rem;">${formatRupiah(total)}</div><div>Total Pendapatan</div></div>
+                <div class="stat-card"><div class="stat-number" style="font-size:1.3rem;">${formatRupiah(avg)}</div><div>Rata-Rata Transaksi</div></div>
+                <div class="stat-card"><div class="stat-number" style="font-size:1.3rem;">${formatRupiah(thisM)}</div><div>Bulan Ini${growth === null ? '' : ` <span style="color:${growth >= 0 ? '#27ae60' : '#e74c3c'};">(${growth >= 0 ? '▲' : '▼'} ${Math.abs(growth).toFixed(1)}%)</span>`}</div></div>
+                <div class="stat-card"><div class="stat-number" style="font-size:1.3rem;">${formatRupiah(last30)}</div><div>30 Hari Terakhir</div></div>
+                <div class="stat-card"><div class="stat-number" style="font-size:1.1rem;">${escapeHtml(courseItems[0]?.label || '-')}</div><div>Kursus Terlaris</div></div>
+            </div>
+        </div>
+        <div class="card"><h3>📈 Pendapatan per Bulan (12 bulan)</h3>${svgBarChart(monthlySeries(series, 12))}</div>
+        <div class="card"><h3>📉 Pendapatan Harian (30 hari)</h3>${svgLineChart(dailySeries(series, 30))}</div>
+        <div class="card"><h3>📚 Pendapatan per Kursus</h3>${htmlHBars(courseItems)}</div>
+        <div class="card"><h3>🏆 Top 5 Pembeli</h3>${htmlHBars(buyerItems, '#e76f51')}</div>
+        <div class="card"><h3>📋 Detail Transaksi</h3>
+            <div style="overflow:auto; max-height:450px;"><table class="report-table"><thead><tr><th>Tanggal</th><th>Pembeli</th><th>Kursus</th><th>Jumlah</th></tr></thead><tbody>
+            ${sales.map(s => `<tr><td>${s.date.toLocaleDateString('id-ID')}</td><td>${escapeHtml(s.user_name)}</td><td>${escapeHtml(s.course_title)}</td><td>${formatRupiah(s.amount)}</td></tr>`).join('') || '<tr><td colspan="4">Belum ada transaksi</td></tr>'}</tbody></table></div>
+            <button id="exportSalesBtn" class="btn-success" style="margin-top:15px;">📥 Export CSV</button>
+            <button id="backBtn" class="btn-back">Kembali</button>
+        </div>`;
+    await renderAdminEarnings(box);
+    document.getElementById("backBtn").onclick = () => renderAdminDashboard();
+    document.getElementById("exportSalesBtn").onclick = () => downloadCsv(
+        [["Tanggal", "Pembeli", "Kursus", "Jumlah"], ...sales.map(s => [s.date.toLocaleDateString('id-ID'), s.user_name, s.course_title, s.amount])],
+        `laporan_penjualan_${new Date().toISOString().slice(0, 10)}.csv`);
+}
+
+// ======================== LIVE SESSION (berbayar, link Google Meet dari pengajar) ========================
+let liveTickInterval = null;
+let editingLiveId = null;
+const MEET_URL_RE = /^https:\/\/(meet\.google\.com|g\.co\/meet)\/\S+$/i;
+
+function liveEndMs(s) { return new Date(s.start_at).getTime() + (Number(s.duration_min) || 60) * 60000; }
+function liveWhen(s) {
+    return new Date(s.start_at).toLocaleString('id-ID', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
+}
+function liveCountdownText(s) {
+    const now = Date.now(), st = new Date(s.start_at).getTime();
+    if (now >= liveEndMs(s)) return '⏹️ Sesi telah selesai';
+    if (now >= st) return '🔴 SEDANG BERLANGSUNG';
+    const diff = st - now, d = Math.floor(diff / 86400000), h = Math.floor(diff % 86400000 / 3600000),
+          m = Math.floor(diff % 3600000 / 60000), sc = Math.floor(diff % 60000 / 1000);
+    return `⏳ Mulai dalam ${d > 0 ? d + 'h ' : ''}${String(h).padStart(2, '0')}j ${String(m).padStart(2, '0')}m ${String(sc).padStart(2, '0')}d`;
+}
+function tickLive() {
+    const els = document.querySelectorAll('[data-live-cd]');
+    if (!els.length) { clearInterval(liveTickInterval); liveTickInterval = null; return; }
+    els.forEach(el => { el.textContent = liveCountdownText({ start_at: el.getAttribute('data-start'), duration_min: el.getAttribute('data-dur') }); });
+}
+function startLiveTick() { if (!liveTickInterval) liveTickInterval = setInterval(tickLive, 1000); tickLive(); }
+
+async function fetchUpcomingLive() {
+    const { data, error } = await supabaseClient.from('live_sessions').select('*').eq('status', 'scheduled').order('start_at', { ascending: true });
+    if (error) { console.warn('live_sessions:', error.message); return []; }
+    return (data || []).filter(s => liveEndMs(s) > Date.now());
+}
+async function myPaidLiveIds() {
+    if (!currentUser?.id) return [];
+    const { data } = await supabaseClient.from('orders').select('live_id').eq('user_id', currentUser.id).eq('kind', 'live').eq('status', 'paid');
+    return (data || []).map(o => Number(o.live_id));
+}
+
+function liveCardHtml(s, paidIds = []) {
+    const paid = paidIds.includes(Number(s.id));
+    return `<div class="card" style="border:2px solid var(--secondary); text-align:left;">
+        <div style="display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; align-items:flex-start;">
+            <div style="flex:1; min-width:220px;">
+                <h3 style="margin:0 0 6px;">🎥 ${escapeHtml(s.title)}</h3>
+                <div style="font-size:0.9rem;">👨‍🏫 ${escapeHtml(s.teacher_name || 'Pengajar')} · ⏱️ ${Number(s.duration_min) || 60} menit</div>
+                <div style="font-size:0.9rem; margin-top:4px;">📅 ${escapeHtml(liveWhen(s))}</div>
+                ${s.description ? `<p style="margin:8px 0 0; font-size:0.9rem; opacity:0.85; white-space:pre-line;">${escapeHtml(s.description)}</p>` : ''}
+            </div>
+            <div style="text-align:center; min-width:170px;">
+                <div class="countdown-badge" data-live-cd data-start="${escapeHtml(String(s.start_at))}" data-dur="${Number(s.duration_min) || 60}" style="margin-bottom:10px;"></div>
+                <div style="font-size:1.3rem; font-weight:bold; color:#27ae60; margin-bottom:8px;">${formatRupiah(s.price)}</div>
+                <button class="btn-success" onclick="joinLive(${Number(s.id)})">${paid ? '🔗 Masuk Live' : '🎟️ Ikut Live Session'}</button>
+            </div>
+        </div></div>`;
+}
+
+// Landing page: daftar live session + hitung mundur
+async function renderLandingLive() {
+    const box = document.getElementById('landingLive');
+    if (!box) return;
+    const list = await fetchUpcomingLive();
+    const box2 = document.getElementById('landingLive');
+    if (!box2 || !list.length) return;
+    const paid = await myPaidLiveIds();
+    box2.innerHTML = `<h2 style="text-align:center; color:white;">🔴 Live Session Class</h2>` + list.map(s => liveCardHtml(s, paid)).join('');
+    startLiveTick();
+}
+
+// Halaman peserta
+async function renderLivePage() {
+    document.getElementById("appRoot").innerHTML = `
+        <div class="tabs"><div class="tab" id="backToDash">Kembali</div><div class="tab active">🎥 Live Session</div></div>
+        <div id="liveList"><div class="card"><div class="alert-info">Memuat jadwal...</div></div></div>`;
+    document.getElementById("backToDash").onclick = () => renderUserDashboard();
+    const [list, paid] = await Promise.all([fetchUpcomingLive(), myPaidLiveIds()]);
+    document.getElementById("liveList").innerHTML = list.length
+        ? `<div class="alert-info" style="margin-bottom:12px;">Live session berbayar. Setelah pembayaran lunas, link Google Meet akan terbuka di sini.</div>` + list.map(s => liveCardHtml(s, paid)).join('')
+        : '<div class="card"><div class="alert-info">Belum ada jadwal live session.</div></div>';
+    startLiveTick();
+}
+
+async function joinLive(id) {
+    if (!currentUser?.id) {
+        try { sessionStorage.setItem('pendingLive', String(id)); } catch (_) {}
+        alert("Silakan login (atau daftar) terlebih dahulu. Setelah itu Anda akan diarahkan ke pembayaran live session.");
+        window.location.hash = '#login'; return;
+    }
+    const { data: s, error } = await supabaseClient.from('live_sessions').select('*').eq('id', id).maybeSingle();
+    if (error || !s || s.status !== 'scheduled') { alert("Live session tidak ditemukan atau dibatalkan."); return; }
+    if (liveEndMs(s) <= Date.now()) { alert("Live session ini sudah selesai."); return; }
+    // Sudah bayar / pengajar pemilik / admin -> langsung ke link
+    const isOwner = currentTeacher && s.teacher_id === currentUser.id;
+    if (isAdmin || isOwner || (await myPaidLiveIds()).includes(Number(id))) return showLiveAccess(id);
+    if (!confirm(`Ikut live session "${s.title}"?\n${liveWhen(s)}\nBiaya ${formatRupiah(s.price)} — bayar via QRIS, lalu link Google Meet terbuka.`)) return;
+    await startCheckout({ kind: 'live', live_id: Number(id) }, async () => {
+        await showLiveAccess(id);
+        if (document.getElementById('liveList')) renderLivePage();
+    }, 'live-pay');
+}
+
+async function showLiveAccess(id) {
+    const { data: url, error } = await supabaseClient.rpc('get_live_link', { p_live: Number(id) });
+    if (error || !url) { alert("Link belum bisa dibuka: " + (error?.message || "belum diatur pengajar") + "\nJika Anda sudah membayar, hubungi admin."); return; }
+    const m = document.getElementById('liveModal'); if (m) m.remove();
+    document.body.insertAdjacentHTML('beforeend', `
+        <div class="modal" id="liveModal" style="display:flex;"><div class="modal-content" style="text-align:center;">
+            <span class="modal-close" onclick="document.getElementById('liveModal').remove()">&times;</span>
+            <h3>✅ Anda Terdaftar</h3>
+            <p>Klik tombol di bawah untuk masuk ke ruang Google Meet saat sesi dimulai.</p>
+            <a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" class="btn-success" style="display:inline-block; padding:12px 24px; border-radius:30px; text-decoration:none; color:white; background:#27ae60; font-weight:bold;">🔗 Masuk Google Meet</a>
+            <p style="font-size:0.8rem; opacity:0.7; margin-top:12px;">Link ini bersifat pribadi, mohon tidak dibagikan. Link juga selalu bisa dibuka lagi dari menu Live Session.</p>
+        </div></div>`);
+}
+window.joinLive = joinLive;
+
+// Setelah login dari landing, lanjutkan ke pembayaran live yang tadi dipilih
+function checkPendingLive() {
+    let id = null;
+    try { id = sessionStorage.getItem('pendingLive'); sessionStorage.removeItem('pendingLive'); } catch (_) {}
+    if (id) setTimeout(() => joinLive(parseInt(id)), 300);
+}
+
+// ======================== LIVE SESSION: RUANG PENGAJAR ========================
+function toLocalInput(iso) {
+    const d = new Date(iso), p = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+async function renderTeacherLive() {
+    const box = document.getElementById("adminContent");
+    box.innerHTML = '<div class="card"><div class="alert-info">Memuat...</div></div>';
+    const { data: list, error } = await supabaseClient.from('live_sessions').select('*').eq('teacher_id', currentUser.id).order('start_at', { ascending: false });
+    if (error) { box.innerHTML = `<div class="card"><div class="alert-warning">${escapeHtml(error.message)}<br><small>Jalankan SQL migrasi live session terlebih dahulu.</small></div></div>`; return; }
+    let edit = editingLiveId ? (list || []).find(x => x.id === editingLiveId) : null, link = '';
+    if (edit) { const { data: l } = await supabaseClient.from('live_session_links').select('meet_url').eq('live_id', edit.id).maybeSingle(); link = l?.meet_url || ''; }
+    const mine = getTeacherCourses();
+    const stat = { scheduled: ['Terjadwal', '#27ae60'], cancelled: ['Dibatalkan', '#e74c3c'] };
+    box.innerHTML = `<div class="card"><h2>🎥 ${edit ? 'Ubah' : 'Jadwalkan'} Live Session</h2>
+        <div class="alert-info">Peserta membayar dulu lewat QRIS, baru bisa melihat link Google Meet yang Anda isi di sini. Jadwal tampil di landing page lengkap dengan hitung mundur.</div>
+        <form id="liveForm">
+            <div class="form-group"><label>Judul</label><input type="text" id="lvTitle" required value="${escapeHtml(edit?.title || '')}"></div>
+            <div class="form-group"><label>Deskripsi (opsional)</label><textarea id="lvDesc" rows="3">${escapeHtml(edit?.description || '')}</textarea></div>
+            <div class="form-group"><label>Terkait kursus (opsional)</label><select id="lvCourse"><option value="">— Umum —</option>${mine.map(c => `<option value="${c.id}" ${edit?.course_id == c.id ? 'selected' : ''}>${escapeHtml(c.title)}</option>`).join('')}</select></div>
+            <div class="form-group"><label>Jadwal mulai (waktu perangkat Anda)</label><input type="datetime-local" id="lvStart" required value="${edit ? toLocalInput(edit.start_at) : ''}"></div>
+            <div class="form-group"><label>Durasi (menit)</label><input type="number" id="lvDur" min="15" max="480" required value="${edit?.duration_min || 60}"></div>
+            <div class="form-group"><label>Harga tiket (Rp, min 1.000)</label><input type="number" id="lvPrice" min="1000" step="500" required value="${edit?.price || ''}"></div>
+            <div class="form-group"><label>Link Google Meet</label><input type="url" id="lvLink" required placeholder="https://meet.google.com/abc-defg-hij" value="${escapeHtml(link)}"></div>
+            <button type="submit" class="btn-success">${edit ? '💾 Simpan Perubahan' : '➕ Jadwalkan'}</button>
+            ${edit ? '<button type="button" class="btn-back" id="lvCancelEdit">Batal Ubah</button>' : ''}
+        </form></div>
+        <div class="card"><h3>📋 Sesi Saya</h3>
+        ${(list || []).length ? `<div style="overflow-x:auto;"><table class="report-table"><thead><tr><th>Judul</th><th>Jadwal</th><th>Harga</th><th>Status</th><th>Aksi</th></tr></thead><tbody>
+        ${list.map(s => { const st = stat[s.status] || [s.status, '#888']; return `<tr>
+            <td>${escapeHtml(s.title)}</td><td>${escapeHtml(liveWhen(s))}</td><td>${formatRupiah(s.price)}</td>
+            <td style="color:${st[1]}; font-weight:bold;">${st[0]}</td>
+            <td><button class="lv-buyers" data-id="${s.id}" style="background:#3498db; padding:5px 10px;">Peserta</button>
+                <button class="lv-edit" data-id="${s.id}" style="background:#27ae60; padding:5px 10px;">Ubah</button>
+                ${s.status === 'scheduled' ? `<button class="lv-cancel" data-id="${s.id}" style="background:#f39c12; padding:5px 10px;">Batalkan</button>` : ''}
+                <button class="lv-del" data-id="${s.id}" style="background:#e74c3c; padding:5px 10px;">Hapus</button></td></tr>`; }).join('')}
+        </tbody></table></div>` : '<div class="alert-info">Belum ada live session.</div>'}
+        <div id="lvBuyers" style="margin-top:15px;"></div></div>`;
+    const cancel = document.getElementById("lvCancelEdit"); if (cancel) cancel.onclick = () => { editingLiveId = null; renderTeacherLive(); };
+    document.getElementById("liveForm").onsubmit = async (e) => {
+        e.preventDefault();
+        const btn = e.target.querySelector('button[type="submit"]'); btn.disabled = true;
+        try {
+            const meet = document.getElementById("lvLink").value.trim();
+            if (!MEET_URL_RE.test(meet)) throw new Error("Link harus berupa link Google Meet (https://meet.google.com/...).");
+            const start = new Date(document.getElementById("lvStart").value);
+            if (isNaN(start) || (!edit && start.getTime() < Date.now())) throw new Error("Jadwal harus di masa depan.");
+            const row = {
+                title: document.getElementById("lvTitle").value.trim(), description: document.getElementById("lvDesc").value.trim(),
+                course_id: document.getElementById("lvCourse").value ? parseInt(document.getElementById("lvCourse").value) : null,
+                start_at: start.toISOString(), duration_min: parseInt(document.getElementById("lvDur").value),
+                price: parseInt(document.getElementById("lvPrice").value), teacher_name: currentTeacher.full_name || ''
+            };
+            let id = edit?.id;
+            if (edit) { const { error: er } = await supabaseClient.from('live_sessions').update(row).eq('id', id); if (er) throw er; }
+            else { const { data: ins, error: er } = await supabaseClient.from('live_sessions').insert({ ...row, teacher_id: currentUser.id }).select('id').single(); if (er) throw er; id = ins.id; }
+            const { error: le } = await supabaseClient.from('live_session_links').upsert({ live_id: id, meet_url: meet }, { onConflict: 'live_id' });
+            if (le) throw le;
+            alert("✅ Live session tersimpan dan tampil di landing page.");
+            editingLiveId = null; renderTeacherLive();
+        } catch (err) { alert("❌ " + err.message); btn.disabled = false; }
+    };
+    document.querySelectorAll(".lv-edit").forEach(b => b.onclick = () => { editingLiveId = parseInt(b.dataset.id); renderTeacherLive(); window.scrollTo(0, 0); });
+    document.querySelectorAll(".lv-cancel").forEach(b => b.onclick = async () => {
+        if (!confirm("Batalkan sesi ini? Peserta yang sudah membayar perlu direfund manual oleh admin.")) return;
+        const { error: er } = await supabaseClient.from('live_sessions').update({ status: 'cancelled' }).eq('id', b.dataset.id);
+        if (er) alert("❌ " + er.message); renderTeacherLive();
+    });
+    document.querySelectorAll(".lv-del").forEach(b => b.onclick = async () => {
+        if (!confirm("Hapus sesi ini permanen?")) return;
+        const { error: er } = await supabaseClient.from('live_sessions').delete().eq('id', b.dataset.id);
+        if (er) alert("❌ " + er.message); renderTeacherLive();
+    });
+    document.querySelectorAll(".lv-buyers").forEach(b => b.onclick = async () => {
+        const out = document.getElementById("lvBuyers"); out.innerHTML = '<div class="alert-info">Memuat peserta...</div>';
+        const { data, error: er } = await supabaseClient.rpc('live_buyers', { p_live: parseInt(b.dataset.id) });
+        if (er) { out.innerHTML = `<div class="alert-danger">${escapeHtml(er.message)}</div>`; return; }
+        const total = (data || []).reduce((s, x) => s + x.amount, 0);
+        out.innerHTML = `<h4>Peserta terdaftar: ${(data || []).length} · Total tiket ${formatRupiah(total)}</h4>` + ((data || []).length ?
+            `<table class="report-table"><thead><tr><th>Nama</th><th>Tanggal Bayar</th><th>Jumlah</th></tr></thead><tbody>${data.map(x => `<tr><td>${escapeHtml(x.buyer_name || '-')}</td><td>${new Date(x.paid_at).toLocaleString('id-ID')}</td><td>${formatRupiah(x.amount)}</td></tr>`).join('')}</tbody></table>` : '<div class="alert-info">Belum ada peserta.</div>');
+    });
+}
+
+// ======================== LIVE SESSION: ADMIN ========================
+async function renderLiveAdmin() {
+    const box = document.getElementById("adminContent");
+    box.innerHTML = '<div class="card"><div class="alert-info">Memuat...</div></div>';
+    const { data: list, error } = await supabaseClient.from('live_sessions').select('*').order('start_at', { ascending: false });
+    if (error) { box.innerHTML = `<div class="card"><div class="alert-danger">${escapeHtml(error.message)}</div></div>`; return; }
+    box.innerHTML = `<div class="card"><h2>🎥 Live Session (${(list || []).length})</h2>
+        <div class="alert-info">Jadwal dibuat oleh pengajar. Admin dapat membatalkan atau menghapus sesi yang bermasalah.</div>
+        <div style="overflow-x:auto;"><table class="report-table"><thead><tr><th>Judul</th><th>Pengajar</th><th>Jadwal</th><th>Harga</th><th>Status</th><th>Aksi</th></tr></thead><tbody>
+        ${(list || []).map(s => `<tr><td>${escapeHtml(s.title)}</td><td>${escapeHtml(s.teacher_name || '-')}</td><td>${escapeHtml(liveWhen(s))}</td><td>${formatRupiah(s.price)}</td><td>${s.status === 'scheduled' ? '✅ Terjadwal' : '❌ Dibatalkan'}</td>
+        <td>${s.status === 'scheduled' ? `<button class="la-cancel" data-id="${s.id}" style="background:#f39c12; padding:5px 10px;">Batalkan</button>` : ''}
+        <button class="la-del" data-id="${s.id}" style="background:#e74c3c; padding:5px 10px;">Hapus</button></td></tr>`).join('') || '<tr><td colspan="6" style="text-align:center;">Belum ada live session</td></tr>'}
+        </tbody></table></div><button id="backBtn" class="btn-back" style="margin-top:12px;">Kembali</button></div>`;
+    document.getElementById("backBtn").onclick = () => renderAdminDashboard();
+    document.querySelectorAll(".la-cancel").forEach(b => b.onclick = async () => {
+        if (!confirm("Batalkan sesi ini?")) return;
+        const { error: er } = await supabaseClient.from('live_sessions').update({ status: 'cancelled' }).eq('id', b.dataset.id);
+        if (er) alert("❌ " + er.message); renderLiveAdmin();
+    });
+    document.querySelectorAll(".la-del").forEach(b => b.onclick = async () => {
+        if (!confirm("Hapus sesi ini permanen?")) return;
+        const { error: er } = await supabaseClient.from('live_sessions').delete().eq('id', b.dataset.id);
+        if (er) alert("❌ " + er.message); renderLiveAdmin();
+    });
+}
+
+// ======================== PERJANJIAN KERJASAMA PENGAJAR ========================
+const AGREEMENT_VERSION = '2026-12-24';
+const OFFLINE_INCENTIVE = 3000000;
+function appNum(key, def) { const v = parseFloat(appSettings?.[key]); return isNaN(v) ? def : v; }
+function ppnRate() { return appNum('ppn_percent', 11); }
+function liveTeacherPct() { return appNum('live_teacher_percent', 60); }
+// Harga jual dianggap sudah termasuk PPN
+function calcPpn(gross) { const r = ppnRate(); return Math.round(gross * r / (100 + r)); }
+
+function teacherAgreementHtml() {
+    const lp = liveTeacherPct();
+    return `
+    <h4 style="text-align:center; margin:0 0 8px;">SURAT PERJANJIAN KERJA SAMA PENGAJAR<br><small>ALFARUQ ONLINE COURSE · Versi ${AGREEMENT_VERSION}</small></h4>
+    <p>Perjanjian ini dibuat antara <strong>Pengelola ALFARUQ Online Course</strong> ("Pengelola") dan <strong>Pengajar</strong> yang mendaftar melalui formulir ini ("Pengajar").</p>
+    <p><strong>Pasal 1 — Ruang Lingkup.</strong> Pengajar menyediakan dan mengelola materi pada kursus yang ditugaskan Pengelola, serta dapat menyelenggarakan Live Session. Pengelola menyediakan platform, pembayaran, dan administrasi.</p>
+    <p><strong>Pasal 2 — Bagi Hasil Kelas Online.</strong></p>
+    <ol style="margin:4px 0 8px 18px;">
+        <li>Pendapatan dari penjualan kelas online dibagi <strong>50% Pengajar : 50% Pengelola</strong>.</li>
+        <li>Dasar pembagian adalah <strong>pendapatan bersih</strong>, yaitu jumlah yang dibayar pembeli <strong>dikurangi biaya referal</strong> (komisi reseller, bila ada) <strong>dan Pajak Pertambahan Nilai (PPN ${ppnRate()}%)</strong>.</li>
+        <li>Penjualan paket bundle dibagi proporsional menurut harga tiap kursus di dalam bundle.</li>
+    </ol>
+    <p><strong>Pasal 3 — Bagi Hasil Live Session.</strong></p>
+    <ol style="margin:4px 0 8px 18px;">
+        <li>Pendapatan tiket Live Session dibagi <strong>${lp}% Pengajar : ${100 - lp}% Pengelola</strong>, dihitung dari jumlah yang dibayar peserta setelah dikurangi PPN.</li>
+        <li>Live Session <strong>tidak termasuk dalam program referal/reseller</strong>; tidak ada komisi referal yang dipotong dari tiket Live Session.</li>
+        <li>Pengajar bertanggung jawab mengisi jadwal dan tautan Google Meet yang benar, serta hadir tepat waktu. Bila sesi dibatalkan, pengembalian dana kepada peserta menjadi beban pendapatan sesi tersebut.</li>
+    </ol>
+    <p><strong>Pasal 4 — Pencairan.</strong> Bagi hasil dapat diajukan melalui dashboard Pengajar (minimal ${formatRupiah(MIN_COMMISSION_PAYOUT)}) dan ditransfer manual oleh Pengelola ke rekening/e-wallet Pengajar.</p>
+    <p><strong>Pasal 5 — Kelas Offline (Ruqyah).</strong></p>
+    <ol style="margin:4px 0 8px 18px;">
+        <li>Peserta dapat mengajukan kelas offline Ruqyah. Pengelola mengonfirmasi ketersediaan Pengajar secara manual; Pengajar berhak menerima atau menolak tanpa sanksi.</li>
+        <li>Durasi pelatihan <strong>2 (dua) hari</strong>.</li>
+        <li>Pihak pengundang <strong>wajib menanggung biaya transportasi dan akomodasi</strong> (penginapan, makan, dan kebutuhan lain selama kegiatan) <strong>pulang-pergi dari pintu rumah hingga kembali ke pintu rumah</strong> Pengajar.</li>
+        <li>Insentif sebesar <strong>${formatRupiah(OFFLINE_INCENTIVE)} per pemateri</strong> yang diundang untuk pelatihan 2 hari.</li>
+    </ol>
+    <p><strong>Pasal 6 — Konten & Etika.</strong> Pengajar menjamin materi adalah karya sendiri atau berizin, tidak melanggar hukum/hak cipta, dan sesuai nilai-nilai yang diajarkan platform. Pengelola dapat menonaktifkan materi atau akun yang melanggar.</p>
+    <p><strong>Pasal 7 — Perubahan & Sengketa.</strong> Perubahan ketentuan diberitahukan tertulis dan berlaku setelah disetujui kembali. Perselisihan diselesaikan secara musyawarah.</p>
+    <p style="font-size:0.8rem; opacity:0.7;">Dengan mencentang persetujuan dan mengetik nama lengkap sebagai tanda tangan elektronik, Pengajar menyatakan telah membaca dan menyetujui seluruh isi perjanjian ini.</p>`;
+}
+function showTeacherAgreement() {
+    const m = document.getElementById('agreementModal'); if (m) m.remove();
+    document.body.insertAdjacentHTML('beforeend', `<div class="modal" id="agreementModal" style="display:flex;"><div class="modal-content" style="max-height:85vh; overflow:auto; text-align:left;">
+        <span class="modal-close" onclick="document.getElementById('agreementModal').remove()">&times;</span>${teacherAgreementHtml()}</div></div>`);
+}
+window.showTeacherAgreement = showTeacherAgreement;
+
+// ======================== HITUNG PENDAPATAN (kelas online & live) ========================
+// rows: pesanan lunas (kind course/bundle/live) + referral_fee + buyer_name
+// asg: [{teacher_id, course_id, share_percent}]   liveMap: { live_id: {teacher_id, title} }
+function computeShareLines(rows, asg, liveMap = {}) {
+    const lines = [];
+    let bundleIds; try { bundleIds = JSON.parse(appSettings['bundle_courses'] || 'null'); } catch (_) { bundleIds = null; }
+    bundleIds = (bundleIds || coursesData.map(c => c.id)).map(Number);
+    for (const r of rows) {
+        const gross = Number(r.gross_amount) || 0, date = new Date(r.created_at), buyer = r.buyer_name || '-';
+        if (r.kind === 'live') {
+            const ls = liveMap[r.live_id]; if (!ls) continue;
+            const ppn = calcPpn(gross), net = gross - ppn, pct = liveTeacherPct();
+            lines.push({ date, kind: 'live', buyer, item: r.item_name, courseId: null, courseTitle: ls.title || r.item_name, teacherId: ls.teacher_id,
+                gross, ppn, referral: 0, net, pct, share: Math.floor(net * pct / 100) });
+            continue;
+        }
+        let parts = [];
+        if (r.kind === 'bundle') {
+            const bc = coursesData.filter(c => bundleIds.includes(Number(c.id)));
+            const sum = bc.reduce((s, c) => s + (c.price || 0), 0) || 1;
+            parts = bc.map(c => ({ course: c, f: (c.price || 0) / sum }));
+        } else {
+            let c = coursesData.find(x => String(x.id) === String(r.course_id));
+            if (!c) c = coursesData.find(x => r.item_name && r.item_name.includes(x.title));
+            if (c) parts = [{ course: c, f: 1 }];
+        }
+        const ppnTotal = calcPpn(gross), ref = Number(r.referral_fee) || 0;
+        for (const p of parts) {
+            const g = Math.round(gross * p.f), ppn = Math.round(ppnTotal * p.f), rf = Math.round(ref * p.f), net = g - ppn - rf;
+            for (const a of asg.filter(a => Number(a.course_id) === Number(p.course.id)))
+                lines.push({ date, kind: 'course', buyer, item: r.item_name || p.course.title, courseId: p.course.id, courseTitle: p.course.title, teacherId: a.teacher_id,
+                    gross: g, ppn, referral: rf, net, pct: Number(a.share_percent) || 0, share: Math.floor(net * (Number(a.share_percent) || 0) / 100) });
+        }
+    }
+    return lines;
+}
+function computeTeacherShares(rows) {
+    const asg = (currentTeacher?.assignments || []).map(a => ({ ...a, teacher_id: currentUser.id }));
+    const liveMap = {}; rows.filter(r => r.kind === 'live').forEach(r => { liveMap[r.live_id] = { teacher_id: currentUser.id, title: r.item_name }; });
+    return computeShareLines(rows, asg, liveMap);
+}
+function sumLines(lines) {
+    const s = { n: lines.length, gross: 0, ppn: 0, referral: 0, net: 0, share: 0 };
+    lines.forEach(x => { s.gross += x.gross; s.ppn += x.ppn; s.referral += x.referral; s.net += x.net; s.share += x.share; });
+    return s;
+}
+function earningsTable(rows) {
+    // rows: [{label, sold, gross, ppn, referral, net, teacher, manager?}]
+    const hasMgr = rows.some(r => r.manager !== undefined);
+    return `<div style="overflow-x:auto;"><table class="report-table"><thead><tr><th>Sumber</th><th>Terjual</th><th>Omzet</th><th>PPN</th><th>Biaya Referal</th><th>Pendapatan Bersih</th><th>Pendapatan Teacher</th>${hasMgr ? '<th>Pengelola</th>' : ''}</tr></thead><tbody>
+    ${rows.map((r, i) => `<tr style="${i === rows.length - 1 && rows.length > 1 ? 'font-weight:bold;' : ''}"><td>${r.label}</td><td style="text-align:center;">${r.sold}</td><td>${formatRupiah(r.gross)}</td><td>−${formatRupiah(r.ppn)}</td><td>−${formatRupiah(r.referral)}</td><td>${formatRupiah(r.net)}</td><td style="color:#27ae60; font-weight:bold;">${formatRupiah(r.teacher)}</td>${hasMgr ? `<td>${formatRupiah(r.manager)}</td>` : ''}</tr>`).join('')}
+    </tbody></table></div>`;
+}
+
+// ======================== DASHBOARD PENGAJAR: PENJUALAN & BAGI HASIL ========================
+async function renderTeacherOverview() {
+    const box = document.getElementById("adminContent");
+    box.innerHTML = '<div class="card"><div class="alert-info">Memuat data penjualan...</div></div>';
+    const { shares, error } = await getTeacherShares();
+    if (error) { box.innerHTML = `<div class="card"><div class="alert-warning">Gagal memuat penjualan: ${escapeHtml(error.message)}<br><small>Pastikan SQL migrasi sudah dijalankan di Supabase.</small></div></div>`; return; }
+    const cls = shares.filter(x => x.kind === 'course'), liv = shares.filter(x => x.kind === 'live');
+    const sc = sumLines(cls), sl = sumLines(liv), st = sumLines(shares);
+    const now = new Date();
+    const thisMonth = shares.filter(x => x.date.getMonth() === now.getMonth() && x.date.getFullYear() === now.getFullYear()).reduce((s, x) => s + x.share, 0);
+    const per = {};
+    getTeacherCourses().forEach(c => { per[c.id] = { title: c.title, pct: teacherShareOf(c.id), count: 0, gross: 0, ppn: 0, referral: 0, share: 0 }; });
+    cls.forEach(x => { const p = per[x.courseId]; if (p) { p.count++; p.gross += x.gross; p.ppn += x.ppn; p.referral += x.referral; p.share += x.share; } });
+    const bal = await getTeacherBalance(shares);
+    const series = shares.map(x => ({ date: x.date, amount: x.share }));
+    const money = v => `<div class="stat-number" style="font-size:1.3rem;">${formatRupiah(v)}</div>`;
+    box.innerHTML = `
+        <div class="card"><h2>📊 Laporan Penjualan & Bagi Hasil</h2>
+            <div class="stats-grid">
+                <div class="stat-card">${money(st.share)}<div>Total Pendapatan Anda</div></div>
+                <div class="stat-card">${money(sc.share)}<div>Dari Kelas Online</div></div>
+                <div class="stat-card">${money(sl.share)}<div>Dari Live Session</div></div>
+                <div class="stat-card">${money(thisMonth)}<div>Bulan Ini</div></div>
+                <div class="stat-card">${money(bal.available)}<div>Bisa Dicairkan</div></div>
+                <div class="stat-card"><div class="stat-number">${sc.n}</div><div>Kursus Terjual</div></div>
+                <div class="stat-card"><div class="stat-number">${sl.n}</div><div>Tiket Live Terjual</div></div>
+                <div class="stat-card">${money(sc.referral)}<div>Total Biaya Referal</div></div>
+                <div class="stat-card">${money(st.ppn)}<div>Total PPN</div></div>
+            </div>
+            <h3 style="margin-top:18px;">Rincian Perhitungan</h3>
+            ${earningsTable([
+                { label: 'Kelas Online', sold: sc.n, gross: sc.gross, ppn: sc.ppn, referral: sc.referral, net: sc.net, teacher: sc.share },
+                { label: 'Live Session (' + liveTeacherPct() + '%)', sold: sl.n, gross: sl.gross, ppn: sl.ppn, referral: 0, net: sl.net, teacher: sl.share },
+                { label: 'Total', sold: st.n, gross: st.gross, ppn: st.ppn, referral: st.referral, net: st.net, teacher: st.share }])}
+            <small style="opacity:0.7;">Pendapatan bersih = dibayar pembeli − PPN ${ppnRate()}% − biaya referal. Live Session tidak dikenai biaya referal. Bundle dibagi proporsional harga kursus.
+            <a href="#" onclick="showTeacherAgreement(); return false;">Lihat perjanjian kerja sama</a></small>
+        </div>
+        <div class="card"><h3>📈 Pendapatan per Bulan (12 bulan)</h3>${svgBarChart(monthlySeries(series, 12))}</div>
+        <div class="card"><h3>📉 Pendapatan Harian (30 hari)</h3>${svgLineChart(dailySeries(series, 30))}</div>
+        <div class="card"><h3>📚 Per Kursus</h3>
+            <div style="overflow-x:auto;"><table class="report-table"><thead><tr><th>Kursus</th><th>Porsi Anda</th><th>Terjual</th><th>Omzet</th><th>PPN</th><th>Biaya Referal</th><th>Pendapatan Anda</th></tr></thead><tbody>
+            ${Object.values(per).map(p => `<tr><td>${escapeHtml(p.title)}</td><td style="text-align:center;">${p.pct}%</td><td style="text-align:center;">${p.count}</td><td>${formatRupiah(p.gross)}</td><td>${formatRupiah(p.ppn)}</td><td>${formatRupiah(p.referral)}</td><td style="color:#27ae60; font-weight:bold;">${formatRupiah(p.share)}</td></tr>`).join('')}
+            </tbody></table></div>
+        </div>
+        <div class="card"><h3>🧾 Detail Transaksi</h3>
+            <div style="overflow:auto; max-height:420px;"><table class="report-table"><thead><tr><th>Tanggal</th><th>Jenis</th><th>Pembeli</th><th>Item</th><th>Omzet</th><th>PPN</th><th>Referal</th><th>%</th><th>Pendapatan Anda</th></tr></thead><tbody>
+            ${shares.map(x => `<tr><td>${x.date.toLocaleDateString('id-ID')}</td><td>${x.kind === 'live' ? '🎥 Live' : '📚 Kelas'}</td><td>${escapeHtml(x.buyer)}</td><td>${escapeHtml(x.courseTitle)}</td><td>${formatRupiah(x.gross)}</td><td>${formatRupiah(x.ppn)}</td><td>${formatRupiah(x.referral)}</td><td style="text-align:center;">${x.pct}%</td><td style="color:#27ae60; font-weight:bold;">+${formatRupiah(x.share)}</td></tr>`).join('') || '<tr><td colspan="9" style="text-align:center;">Belum ada transaksi</td></tr>'}
+            </tbody></table></div>
+            <button id="tExportCsv" class="btn-success" style="margin-top:12px;">📥 Export CSV</button>
+        </div>`;
+    document.getElementById("tExportCsv").onclick = () => downloadCsv(
+        [["Tanggal", "Jenis", "Pembeli", "Item", "Omzet", "PPN", "Biaya Referal", "Persen", "Pendapatan Teacher"],
+         ...shares.map(x => [x.date.toLocaleDateString('id-ID'), x.kind, x.buyer, x.courseTitle, x.gross, x.ppn, x.referral, x.pct, x.share])],
+        `pendapatan_teacher_${new Date().toISOString().slice(0, 10)}.csv`);
+}
+
+// ======================== ADMIN: PENDAPATAN, PPN, REFERAL, BAGI HASIL ========================
+async function renderAdminEarnings(box) {
+    const { data: rows, error } = await supabaseClient.rpc('admin_sales_orders');
+    if (error) { box.insertAdjacentHTML('afterbegin', `<div class="card"><div class="alert-warning">Rincian bagi hasil gagal dimuat: ${escapeHtml(error.message)}<br><small>Jalankan agreement_migration.sql di Supabase.</small></div></div>`); return; }
+    const [{ data: asg }, { data: ts }, { data: lives }, { data: pays }] = await Promise.all([
+        supabaseClient.from('teacher_courses').select('*'), supabaseClient.from('teachers').select('user_id, full_name'),
+        supabaseClient.from('live_sessions').select('id, teacher_id, title'),
+        supabaseClient.from('withdraw_requests').select('user_id, amount, status').eq('type', 'teacher_share')]);
+    const liveMap = {}; (lives || []).forEach(l => liveMap[l.id] = { teacher_id: l.teacher_id, title: l.title });
+    const lines = computeShareLines(rows || [], asg || [], liveMap);
+    const online = (rows || []).filter(r => r.kind !== 'live'), live = (rows || []).filter(r => r.kind === 'live');
+    const agg = list => ({ gross: list.reduce((s, r) => s + (Number(r.gross_amount) || 0), 0), ppn: list.reduce((s, r) => s + calcPpn(Number(r.gross_amount) || 0), 0),
+        referral: list.reduce((s, r) => s + (r.kind === 'live' ? 0 : Number(r.referral_fee) || 0), 0) });
+    const o = agg(online), l = agg(live);
+    o.net = o.gross - o.ppn - o.referral; l.net = l.gross - l.ppn;
+    const to = sumLines(lines.filter(x => x.kind === 'course')).share, tl = sumLines(lines.filter(x => x.kind === 'live')).share;
+    const nCourse = online.filter(r => r.kind === 'course').length, nBundle = online.filter(r => r.kind === 'bundle').length;
+    const tot = { gross: o.gross + l.gross, ppn: o.ppn + l.ppn, referral: o.referral, net: o.net + l.net };
+    const tname = {}; (ts || []).forEach(t => tname[t.user_id] = t.full_name);
+    const per = {};
+    lines.forEach(x => { const p = per[x.teacherId] = per[x.teacherId] || { name: tname[x.teacherId] || '?', cls: 0, liv: 0 }; if (x.kind === 'live') p.liv += x.share; else p.cls += x.share; });
+    Object.keys(per).forEach(id => {
+        per[id].paid = (pays || []).filter(p => p.user_id === id && p.status === 'approved').reduce((s, p) => s + p.amount, 0);
+        per[id].pending = (pays || []).filter(p => p.user_id === id && p.status === 'pending').reduce((s, p) => s + p.amount, 0);
+    });
+    const stat = (v, lbl) => `<div class="stat-card"><div class="stat-number" style="font-size:1.3rem;">${v}</div><div>${lbl}</div></div>`;
+    box.insertAdjacentHTML('afterbegin', `
+        <div class="card"><h2>💼 Rincian Pendapatan, Pajak & Bagi Hasil</h2>
+            <div class="stats-grid">
+                ${stat(nCourse + ' + ' + nBundle, 'Kursus + Bundle Terjual')}
+                ${stat(live.length, 'Tiket Live Terjual')}
+                ${stat(formatRupiah(tot.gross), 'Total Omzet')}
+                ${stat(formatRupiah(tot.ppn), 'Total PPN')}
+                ${stat(formatRupiah(tot.referral), 'Total Biaya Referal')}
+                ${stat(formatRupiah(to + tl), 'Total Pendapatan Teacher')}
+                ${stat(formatRupiah(tot.net - to - tl), 'Pendapatan Pengelola')}
+            </div>
+            <h3 style="margin-top:18px;">Per Sumber</h3>
+            ${earningsTable([
+                { label: 'Kelas Online (50:50)', sold: nCourse + ' kursus, ' + nBundle + ' bundle', gross: o.gross, ppn: o.ppn, referral: o.referral, net: o.net, teacher: to, manager: o.net - to },
+                { label: 'Live Session (' + liveTeacherPct() + ':' + (100 - liveTeacherPct()) + ')', sold: live.length, gross: l.gross, ppn: l.ppn, referral: 0, net: l.net, teacher: tl, manager: l.net - tl },
+                { label: 'Total', sold: online.length + live.length, gross: tot.gross, ppn: tot.ppn, referral: tot.referral, net: tot.net, teacher: to + tl, manager: tot.net - to - tl }])}
+            <small style="opacity:0.7;">Harga dianggap sudah termasuk PPN ${ppnRate()}% (atur di app_settings: ppn_percent). Biaya referal = komisi reseller yang tercatat. Live Session tidak ada referal. Kursus yang belum punya pengajar otomatis menjadi pendapatan pengelola.</small>
+            <h3 style="margin-top:18px;">Per Pengajar</h3>
+            ${Object.keys(per).length ? `<div style="overflow-x:auto;"><table class="report-table"><thead><tr><th>Pengajar</th><th>Kelas Online</th><th>Live Session</th><th>Total</th><th>Sudah Dicairkan</th><th>Diproses</th><th>Sisa Hak</th></tr></thead><tbody>
+            ${Object.values(per).map(p => `<tr><td>${escapeHtml(p.name)}</td><td>${formatRupiah(p.cls)}</td><td>${formatRupiah(p.liv)}</td><td style="font-weight:bold;">${formatRupiah(p.cls + p.liv)}</td><td>${formatRupiah(p.paid)}</td><td>${formatRupiah(p.pending)}</td><td style="color:#27ae60; font-weight:bold;">${formatRupiah(Math.max(0, p.cls + p.liv - p.paid - p.pending))}</td></tr>`).join('')}</tbody></table></div>` : '<div class="alert-info">Belum ada pendapatan pengajar.</div>'}
+        </div>`);
+}
+
+// ======================== KELAS OFFLINE (RUQYAH) ========================
+function isRuqyahCourse(c) { return /ruqyah|rmtk/i.test((c?.title || '') + ' ' + (c?.id || '')); }
+function waNumber(p) { let d = String(p || '').replace(/\D/g, ''); if (d.startsWith('0')) d = '62' + d.slice(1); return d; }
+function offlineTermsHtml() {
+    return `<ul style="margin:6px 0 6px 18px;">
+        <li>Durasi pelatihan <strong>2 hari</strong>.</li>
+        <li>Pengundang <strong>wajib menanggung biaya transportasi dan akomodasi</strong> (penginapan, makan, dan kebutuhan lain) pemateri <strong>pulang-pergi dari pintu rumah hingga kembali ke pintu rumah</strong>.</li>
+        <li>Insentif pemateri <strong>${formatRupiah(OFFLINE_INCENTIVE)} per pemateri</strong> yang diundang.</li>
+        <li>Ketersediaan pemateri <strong>dikonfirmasi manual oleh admin</strong>; pengajuan ini belum menjadi jaminan jadwal.</li></ul>`;
+}
+const OFFLINE_STATUS = { pending: ['⏳ Menunggu konfirmasi', '#f39c12'], confirmed: ['✅ Pemateri tersedia', '#27ae60'], rejected: ['❌ Belum bisa dipenuhi', '#e74c3c'] };
+
+async function renderOfflineRequest(courseId) {
+    const course = coursesData.find(c => c.id === courseId);
+    document.getElementById("appRoot").innerHTML = `
+        <div class="tabs"><div class="tab" id="backStore">Kembali</div><div class="tab active">📍 Ajukan Kelas Offline</div></div>
+        <div class="card"><h2>📍 Ajukan Kelas Offline — ${escapeHtml(course?.title || 'Ruqyah')}</h2>
+        <div class="alert-warning"><strong>Ketentuan pengundang:</strong>${offlineTermsHtml()}</div>
+        <form id="offlineForm">
+            <div class="form-group"><label>Nama Pengundang / Penanggung Jawab</label><input type="text" id="ofName" required value="${escapeHtml(currentUser?.name || '')}"></div>
+            <div class="form-group"><label>WhatsApp</label><input type="text" id="ofPhone" required value="${escapeHtml(currentUser?.phone || '')}"></div>
+            <div class="form-group"><label>Komunitas / Lembaga (opsional)</label><input type="text" id="ofOrg"></div>
+            <div class="form-group"><label>Lokasi kegiatan (alamat, kota, provinsi)</label><textarea id="ofLoc" rows="2" required></textarea></div>
+            <div class="form-group"><label>Rencana tanggal (2 hari berturut-turut, boleh beberapa alternatif)</label><input type="text" id="ofDates" required placeholder="Contoh: 14-15 Maret 2027 atau 21-22 Maret 2027"></div>
+            <div class="form-group"><label>Perkiraan jumlah peserta</label><input type="number" id="ofPeople" min="1" required value="20"></div>
+            <div class="form-group"><label>Jumlah pemateri yang diundang</label><input type="number" id="ofSpeakers" min="1" max="10" required value="1"></div>
+            <div class="alert-info" id="ofEstimate"></div>
+            <div class="form-group"><label>Catatan (opsional)</label><textarea id="ofNotes" rows="2"></textarea></div>
+            <div class="checkbox-group"><input type="checkbox" id="ofAgree" required> <label>Saya memahami dan bersedia memenuhi ketentuan di atas.</label></div>
+            <button type="submit" class="btn-success">📨 Kirim Pengajuan</button>
+        </form></div>
+        <div class="card"><h3>Riwayat Pengajuan Saya</h3><div id="ofHistory"><div class="alert-info">Memuat...</div></div></div>`;
+    document.getElementById("backStore").onclick = () => renderStorePage();
+    const upd = () => { const n = Math.max(1, parseInt(document.getElementById("ofSpeakers").value) || 1);
+        document.getElementById("ofEstimate").innerHTML = `Insentif pemateri: ${n} × ${formatRupiah(OFFLINE_INCENTIVE)} = <strong>${formatRupiah(n * OFFLINE_INCENTIVE)}</strong><br><small>Belum termasuk transportasi & akomodasi yang ditanggung langsung oleh pengundang.</small>`; };
+    document.getElementById("ofSpeakers").oninput = upd; upd();
+    const loadHistory = async () => {
+        const { data, error } = await supabaseClient.from('offline_requests').select('*').eq('user_id', currentUser.id).order('created_at', { ascending: false });
+        const h = document.getElementById("ofHistory");
+        if (error) { h.innerHTML = `<div class="alert-warning">${escapeHtml(error.message)}</div>`; return; }
+        h.innerHTML = (data || []).length ? `<div style="overflow-x:auto;"><table class="report-table"><thead><tr><th>Tanggal Ajuan</th><th>Lokasi</th><th>Rencana</th><th>Status</th><th>Catatan Admin</th></tr></thead><tbody>
+            ${data.map(r => { const s = OFFLINE_STATUS[r.status] || [r.status, '#888']; return `<tr><td>${new Date(r.created_at).toLocaleDateString('id-ID')}</td><td>${escapeHtml(r.location)}</td><td>${escapeHtml(r.preferred_dates)}</td><td style="color:${s[1]}; font-weight:bold;">${s[0]}</td><td>${escapeHtml(r.admin_note || '-')}</td></tr>`; }).join('')}</tbody></table></div>` : '<div class="alert-info">Belum ada pengajuan.</div>';
+    };
+    await loadHistory();
+    document.getElementById("offlineForm").onsubmit = async (e) => {
+        e.preventDefault();
+        const btn = e.target.querySelector('button[type="submit"]'); btn.disabled = true;
+        const row = { user_id: currentUser.id, course_id: courseId, course_title: course?.title || '', requester_name: document.getElementById("ofName").value.trim(),
+            phone: document.getElementById("ofPhone").value.trim(), organization: document.getElementById("ofOrg").value.trim(), location: document.getElementById("ofLoc").value.trim(),
+            preferred_dates: document.getElementById("ofDates").value.trim(), participants: parseInt(document.getElementById("ofPeople").value),
+            speakers: parseInt(document.getElementById("ofSpeakers").value), notes: document.getElementById("ofNotes").value.trim(), status: 'pending' };
+        const { error } = await supabaseClient.from('offline_requests').insert(row);
+        if (error) { alert("❌ Gagal mengirim: " + error.message); btn.disabled = false; return; }
+        const msg = encodeURIComponent(`Assalamu'alaikum admin ALFARUQ, saya ${row.requester_name} baru mengajukan kelas offline ${row.course_title} di ${row.location}, rencana ${row.preferred_dates}, ${row.speakers} pemateri. Mohon konfirmasi ketersediaan pemateri. Terima kasih.`);
+        alert("✅ Pengajuan terkirim ke admin. Admin akan mengonfirmasi ketersediaan pemateri.");
+        document.getElementById("offlineForm").outerHTML = `<div class="alert-success">✅ Pengajuan terkirim. Agar lebih cepat, Anda juga bisa kabari admin lewat WhatsApp:<br>
+            <a href="https://wa.me/${settings.defaultWhatsappNumber}?text=${msg}" target="_blank" rel="noopener" style="display:inline-block; margin-top:8px; background:#27ae60; color:white; padding:10px 20px; border-radius:30px; text-decoration:none; font-weight:bold;">💬 Kabari Admin via WhatsApp</a></div>`;
+        await loadHistory();
+    };
+}
+
+async function renderOfflineAdmin() {
+    const box = document.getElementById("adminContent");
+    box.innerHTML = '<div class="card"><div class="alert-info">Memuat...</div></div>';
+    const { data, error } = await supabaseClient.from('offline_requests').select('*').order('created_at', { ascending: false });
+    if (error) { box.innerHTML = `<div class="card"><div class="alert-danger">${escapeHtml(error.message)}<br><small>Jalankan agreement_migration.sql.</small></div></div>`; return; }
+    box.innerHTML = `<div class="card"><h2>📍 Pengajuan Kelas Offline (${(data || []).filter(r => r.status === 'pending').length} menunggu)</h2>
+        <div class="alert-info">Konfirmasi manual ketersediaan pemateri sesuai kontrak: durasi 2 hari · transportasi & akomodasi PP pintu ke pintu ditanggung pengundang · insentif ${formatRupiah(OFFLINE_INCENTIVE)}/pemateri.</div>
+        ${(data || []).map(r => { const s = OFFLINE_STATUS[r.status] || [r.status, '#888'];
+            const wa = `https://wa.me/${waNumber(r.phone)}?text=${encodeURIComponent(`Assalamu'alaikum ${r.requester_name}, terkait pengajuan kelas offline ${r.course_title} di ${r.location} (${r.preferred_dates}). Kami konfirmasi ketentuan: durasi 2 hari, pengundang menanggung transportasi & akomodasi (PP pintu ke pintu) serta insentif ${formatRupiah(OFFLINE_INCENTIVE)} per pemateri (${r.speakers} pemateri = ${formatRupiah(r.speakers * OFFLINE_INCENTIVE)}).`)}`;
+            return `<div style="border:1px solid rgba(128,128,128,0.3); border-radius:12px; padding:14px; margin:12px 0;">
+            <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px;"><strong>${escapeHtml(r.course_title || 'Ruqyah')} — ${escapeHtml(r.requester_name)}</strong><span style="color:${s[1]}; font-weight:bold;">${s[0]}</span></div>
+            <div style="font-size:0.9rem; margin-top:6px; line-height:1.6;">
+                📞 ${escapeHtml(r.phone)}${r.organization ? ' · 🏢 ' + escapeHtml(r.organization) : ''}<br>
+                📍 ${escapeHtml(r.location)}<br>📅 ${escapeHtml(r.preferred_dates)} · 👥 ${r.participants} peserta · 🎤 ${r.speakers} pemateri (insentif ${formatRupiah(r.speakers * OFFLINE_INCENTIVE)})<br>
+                ${r.notes ? '📝 ' + escapeHtml(r.notes) + '<br>' : ''}${r.admin_note ? '🗒️ <em>Catatan admin: ' + escapeHtml(r.admin_note) + '</em><br>' : ''}
+                <small>Diajukan ${new Date(r.created_at).toLocaleString('id-ID')}</small></div>
+            <div style="margin-top:10px;"><a href="${wa}" target="_blank" rel="noopener" style="display:inline-block; background:#25d366; color:white; padding:6px 14px; border-radius:20px; text-decoration:none; font-size:0.9rem;">💬 WhatsApp Pengundang</a>
+                ${r.status !== 'confirmed' ? `<button class="of-ok" data-id="${r.id}" style="background:#27ae60; padding:5px 12px;">✅ Pemateri Tersedia</button>` : ''}
+                ${r.status !== 'rejected' ? `<button class="of-no" data-id="${r.id}" style="background:#e74c3c; padding:5px 12px;">❌ Tidak Bisa</button>` : ''}</div></div>`; }).join('') || '<p>Belum ada pengajuan.</p>'}
+        <button id="backBtn" class="btn-back">Kembali</button></div>`;
+    document.getElementById("backBtn").onclick = () => renderAdminDashboard();
+    const setStatus = async (id, status, promptText) => {
+        const note = prompt(promptText, ''); if (note === null) return;
+        const { error: er } = await supabaseClient.from('offline_requests').update({ status, admin_note: note.trim() || null, decided_at: new Date().toISOString() }).eq('id', id);
+        if (er) alert("❌ " + er.message); renderOfflineAdmin();
+    };
+    document.querySelectorAll(".of-ok").forEach(b => b.onclick = () => setStatus(b.dataset.id, 'confirmed', "Nama pemateri yang tersedia / catatan untuk pengundang:"));
+    document.querySelectorAll(".of-no").forEach(b => b.onclick = () => setStatus(b.dataset.id, 'rejected', "Alasan / catatan untuk pengundang:"));
+}
+
+window.renderOfflineAdminFromDash = () => { const t = document.getElementById('offlineAdminTab'); if (t) t.click(); };
+
 // ======================== ROUTING ========================
 async function route() {
     let hash = window.location.hash.slice(1);
@@ -4002,6 +4962,9 @@ async function route() {
     else if (hash === "login") renderLoginForm();
     else if (hash === "forgot-password") renderForgotPassword();
     else if (hash === "dashboard") { if (currentUser) renderUserDashboard(); else window.location.hash = "#login"; }
+    else if (hash === "register-teacher") renderTeacherRegister();
+    else if (hash === "teacher-login") renderTeacherLogin();
+    else if (hash === "teacher-dashboard") { if (currentUser && currentTeacher && currentTeacher.status === 'approved') renderTeacherDashboard(); else window.location.hash = "#teacher-login"; }
     else if (hash === "admin") renderAdminLogin();
     else if (hash === "admin-dashboard") { if (isAdmin) renderAdminDashboard(); else { alert("Akses ditolak"); window.location.hash = "#landing"; } }
     else {
